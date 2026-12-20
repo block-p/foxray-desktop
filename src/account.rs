@@ -239,7 +239,12 @@ fn profile_dirs(root: &Path) -> Vec<PathBuf> {
                     .map(|(_, v)| v.as_str())
             };
             if let Some(path) = value("Default").filter(|_| name.starts_with("Install")) {
-                profiles.push(root.join(path));
+                let path = PathBuf::from(path);
+                profiles.push(if path.is_absolute() {
+                    path
+                } else {
+                    root.join(path)
+                });
             } else if let Some(path) = value("Path") {
                 profiles.push(if value("IsRelative") == Some("0") {
                     PathBuf::from(path)
