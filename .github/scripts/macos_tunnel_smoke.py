@@ -21,13 +21,19 @@ def line(conn):
         return reader.readline().decode().strip()
 
 
-def mock_server(server, target):
-    conn, _ = server.accept()
+def mock_server(server):
+    while True:
+        conn, _ = server.accept()
+        threading.Thread(target=respond, args=(conn,), daemon=True).start()
+
+
+def respond(conn):
     with conn, conn.makefile("rb") as reader:
         assert reader.read(1) == b"\x05"
         reader.read(reader.read(1)[0])
         conn.sendall(b"\x05\x00")
-        assert reader.read(3) == b"\x05\x01\x00"
+        if reader.read(3) != b"\x05\x01\x00":
+            return
         atyp = reader.read(1)[0]
         if atyp == 3:
             destination = reader.read(reader.read(1)[0]).decode()
@@ -36,11 +42,11 @@ def mock_server(server, target):
         else:
             assert atyp == 4
             destination = socket.inet_ntop(socket.AF_INET6, reader.read(16))
-        assert destination == target, destination
-        reader.read(2)
+        if destination not in (test_ip, test_ipv6) or reader.read(2) != (8080).to_bytes(2, "big"):
+            return
         conn.sendall(b"\x05\x00\x00\x01" + bytes(6))
         assert reader.read(4) == b"ping"
-        conn.sendall(b"pong")
+        conn.sendall(socket.inet_pton(socket.AF_INET6 if ":" in destination else socket.AF_INET, destination))
 
 
 def route():
@@ -52,6 +58,7 @@ with tempfile.TemporaryDirectory(dir="/tmp") as tmp, socket.socket() as socks:
     directory.mkdir()
     socks.bind(("127.0.0.1", 0))
     socks.listen()
+    threading.Thread(target=mock_server, args=(socks,), daemon=True).start()
     initial = route()
     for enabled in (False, True):
         path = str(directory / f"{enabled}.sock")
@@ -71,10 +78,11 @@ with tempfile.TemporaryDirectory(dir="/tmp") as tmp, socket.socket() as socks:
                     assert ready.startswith("READY utun"), ready
                     assert route() == ready.split()[1]
                     for target in (test_ip, test_ipv6):
-                        threading.Thread(target=mock_server, args=(socks, target), daemon=True).start()
+                        print("Testing", target, "kill switch", enabled, flush=True)
                         with socket.create_connection((target, 8080), timeout=10) as client:
                             client.sendall(b"ping")
-                            assert client.makefile("rb").read(4) == b"pong"
+                            expected = socket.inet_pton(client.family, target)
+                            assert client.makefile("rb").read(len(expected)) == expected
                     conn.shutdown(socket.SHUT_WR)
                     assert line(conn) == "STOPPED"
                 assert helper.wait(timeout=20) == 0
