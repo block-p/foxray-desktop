@@ -138,22 +138,27 @@ impl Tunnel {
     }
 
     pub fn wait_for_cleanup(mut self) -> Result<(), String> {
-        if let Some(mut stream) = self.stream.take() {
-            stream
-                .set_read_timeout(Some(Duration::from_secs(15)))
-                .map_err(|e| e.to_string())?;
-            stream
-                .shutdown(std::net::Shutdown::Write)
-                .map_err(|e| e.to_string())?;
-            let mut response = String::new();
-            BufReader::new(stream)
-                .read_to_string(&mut response)
-                .map_err(|e| format!("Tunnel cleanup did not finish: {e}"))?;
-            if response.starts_with("ERROR ") {
-                return Err(response.trim().to_owned());
+        let result = (|| {
+            if let Some(stream) = self.stream.take() {
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(15)))
+                    .map_err(|e| e.to_string())?;
+                if !peer_closed(&stream) {
+                    stream
+                        .shutdown(std::net::Shutdown::Write)
+                        .map_err(|e| e.to_string())?;
+                }
+                let mut response = String::new();
+                BufReader::new(stream)
+                    .read_to_string(&mut response)
+                    .map_err(|e| format!("Tunnel cleanup did not finish: {e}"))?;
+                if response.starts_with("ERROR ") {
+                    return Err(response.trim().to_owned());
+                }
             }
-        }
-        cleanup_stale_session()
+            Ok(())
+        })();
+        result.and(cleanup_stale_session())
     }
 
     pub fn exited(&mut self) -> bool {
@@ -327,16 +332,6 @@ pub fn helper(args: Vec<String>) -> Result<(), String> {
             .proxy_addr(req.local)
             .bypass_ips(&bypass_v4)
             .ipv6_default_route(true);
-        if req.kill_switch {
-            firewall::install(&name, &bypass)?;
-        }
-        let state = tproxy_config::tproxy_setup(&routes)
-            .await
-            .map_err(|e| format!("Could not configure macOS routes and DNS: {e}"))?;
-        if let Err(error) = configure_ipv6_route(&name, &bypass_v6) {
-            let _ = tproxy_config::tproxy_remove(Some(state)).await;
-            return Err(error);
-        }
         let args = Args {
             proxy: format!("socks5://{}", req.local)
                 .as_str()
@@ -347,17 +342,40 @@ pub fn helper(args: Vec<String>) -> Result<(), String> {
             ipv6_enabled: true,
             ..Default::default()
         };
-        writeln!(stream, "READY {name}")
-            .map_err(|e| format!("Could not report tunnel readiness: {e}"))?;
-        stream.flush().map_err(|e| e.to_string())?;
         let monitor = stream.try_clone().map_err(|e| e.to_string())?;
+        let state = tproxy_config::tproxy_setup(&routes)
+            .await
+            .map_err(|e| format!("Could not configure macOS routes and DNS: {e}"))?;
+        if let Err(error) = configure_ipv6_route(&name, &bypass_v6) {
+            let _ = tproxy_config::tproxy_remove(Some(state)).await;
+            return Err(error);
+        }
+        let ready = (|| {
+            if req.kill_switch {
+                firewall::install(&name, &bypass)?;
+            }
+            writeln!(stream, "READY {name}").map_err(|e| e.to_string())?;
+            stream.flush().map_err(|e| e.to_string())
+        })();
+        if let Err(error) = ready {
+            let ipv6_cleanup = restore_ipv6_route();
+            let cleanup = tproxy_config::tproxy_remove(Some(state)).await;
+            let pf_cleanup = firewall::remove();
+            ipv6_cleanup?;
+            cleanup.map_err(|e| e.to_string())?;
+            pf_cleanup?;
+            return Err(error);
+        }
         let stop_rx = stop.clone();
+        let closed = std::sync::Arc::new(AtomicBool::new(false));
+        let peer_disconnected = closed.clone();
         thread::spawn(move || {
             let mut reader = monitor;
             let mut byte = [0u8; 1];
             loop {
                 match reader.read(&mut byte) {
                     Ok(0) | Err(_) => {
+                        peer_disconnected.store(true, Ordering::Release);
                         stop_rx.cancel();
                         break;
                     }
@@ -366,7 +384,7 @@ pub fn helper(args: Vec<String>) -> Result<(), String> {
             }
         });
         let result = tokio::spawn(tun2proxy::run(device, 1500, args, stop.clone())).await;
-        let disconnected = stop.is_cancelled();
+        let disconnected = closed.load(Ordering::Acquire);
         let ipv6_cleanup = restore_ipv6_route();
         let cleanup = tproxy_config::tproxy_remove(Some(state))
             .await
@@ -434,10 +452,10 @@ fn default_ipv6_route() -> Result<(String, String, bool), String> {
         })
         .ok_or("Could not read the current IPv6 network interface.")?
         .to_owned();
-    let scoped = !text
+    let scoped = text
         .lines()
         .find_map(|line| line.trim().strip_prefix("flags:"))
-        .is_some_and(|flags| flags.contains("GLOBAL"));
+        .is_some_and(|flags| flags.contains("IFSCOPE"));
     Ok((gateway, interface, scoped))
 }
 

@@ -1483,7 +1483,7 @@ impl FoxholeApp {
                                     .line_height(px(18.))
                                     .text_color(rgb(MUTED))
                                     .child(
-                                        "Tunnel mode needs a one-time system helper. You'll be asked for administrator permission once; later Tunnel connections won't ask again.",
+                                        if cfg!(target_os = "macos") { "Install the Mac tunnel helper. macOS asks for administrator permission to install it and to start a tunnel." } else { "Tunnel mode needs a one-time system helper. You'll be asked for administrator permission once; later Tunnel connections won't ask again." },
                                     ),
                             )
                             .child(div().h(px(4.)).flex_shrink_0())
@@ -2196,89 +2196,34 @@ impl FoxholeApp {
             )
     }
 
-    fn mode_selector(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let can_select = self.connection.is_none() && !self.connecting && !self.disconnecting && !self.installing && !self.helper_prompt;
-        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(2.))
-                            .p(px(2.))
-                            .rounded(px(8.))
-                            .border_1()
-                            .border_color(rgb(BORDER))
-                            .bg(rgb(PANEL))
-                            .when(!can_select, |el| el.opacity(0.55))
-                            .child({
-                                let selected = !self.whole_system;
-                                div()
-                                    .id("proxy-mode")
-                                    .role(gpui::Role::Button)
-                                    .aria_label("Proxy mode")
-                                    .h(px(26.))
-                                    .px(px(10.))
-                                    .rounded(px(6.))
-                                    .flex()
-                                    .items_center()
-                                    .cursor_pointer()
-                                    .bg(rgb(if selected { GREEN } else { PANEL }))
-                                    .text_color(rgb(if selected { ON_ACCENT } else { MUTED }))
-                                    .font_family(FONT_SANS)
-                                    .font_weight(if selected {
-                                        gpui::FontWeight::BOLD
-                                    } else {
-                                        gpui::FontWeight::MEDIUM
-                                    })
-                                    .text_size(px(11.))
-                                    .child("Proxy")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if can_select {
-                                            this.whole_system = false;
-                                            cx.notify();
-                                        }
-                                    }))
-                            })
-                            .when(
-                                cfg!(any(
-                                    target_os = "linux",
-                                    target_os = "windows",
-                                    target_os = "macos"
-                                )),
-                                |el| {
-                                    el.child({
-                                        let selected = self.whole_system;
-                                        div()
-                                            .id("tun-mode")
-                                            .role(gpui::Role::Button)
-                                            .aria_label("Tunnel mode")
-                                            .h(px(26.))
-                                            .px(px(10.))
-                                            .rounded(px(6.))
-                                            .flex()
-                                            .items_center()
-                                            .cursor_pointer()
-                                            .bg(rgb(if selected { GREEN } else { PANEL }))
-                                            .text_color(rgb(if selected {
-                                                ON_ACCENT
-                                            } else {
-                                                MUTED
-                                            }))
-                                            .font_family(FONT_SANS)
-                                            .font_weight(if selected {
-                                                gpui::FontWeight::BOLD
-                                            } else {
-                                                gpui::FontWeight::MEDIUM
-                                            })
-                                            .text_size(px(11.))
-                                            .child("Tunnel")
-                                            .on_click(cx.listener(move |this, _, _, cx| {
-                                                if can_select {
-                                                    this.whole_system = true;
-                                                    cx.notify();
-                                                }
-                                            }))
-                                    })
-                                },
-                            )
+    fn mode_selector(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let can_select = self.connection.is_none()
+            && !self.connecting && !self.disconnecting && !self.installing && !self.helper_prompt;
+        let mut selector = div().flex().items_center().gap(px(2.)).p(px(2.))
+            .rounded(px(8.)).border_1().border_color(rgb(BORDER)).bg(rgb(PANEL))
+            .when(!can_select, |el| el.opacity(0.55));
+        for (id, label, tunnel) in [("proxy-mode", "Proxy", false), ("tun-mode", "Tunnel", true)] {
+            if tunnel && !cfg!(any(target_os = "linux", target_os = "windows", target_os = "macos")) {
+                continue;
+            }
+            let selected = self.whole_system == tunnel;
+            selector = selector.child(
+                div().id(id).role(gpui::Role::Button).aria_label(format!("{label} mode"))
+                    .h(px(26.)).px(px(10.)).rounded(px(6.)).flex().items_center().cursor_pointer()
+                    .bg(rgb(if selected { GREEN } else { PANEL }))
+                    .text_color(rgb(if selected { ON_ACCENT } else { MUTED }))
+                    .font_family(FONT_SANS)
+                    .font_weight(if selected { gpui::FontWeight::BOLD } else { gpui::FontWeight::MEDIUM })
+                    .text_size(px(11.)).child(label)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if can_select {
+                            this.whole_system = tunnel;
+                            cx.notify();
+                        }
+                    })),
+            );
+        }
+        selector
     }
 
     fn settings_page(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -2673,7 +2618,7 @@ impl FoxholeApp {
                                     div()
                                         .text_size(px(11.))
                                         .text_color(rgb(SUBTLE))
-                                        .child("Installed and ready. Tunnel connects without another password prompt."),
+                                        .child(if cfg!(target_os = "macos") { "Installed and ready. Connect to authorize the Mac tunnel." } else { "Installed and ready. Tunnel connects without another password prompt." }),
                                 ),
                         )
                         .child(icons::icon_colored("check", 15., GREEN)),
