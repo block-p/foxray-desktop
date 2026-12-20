@@ -193,7 +193,7 @@ impl Proxy {
                 name,
             }),
             alternatives: RwLock::new(Vec::new()),
-            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
             direct_egress: RwLock::new(None),
             #[cfg(any(target_os = "windows", target_os = "macos"))]
             renewal_addresses: RwLock::new(Vec::new()),
@@ -266,7 +266,7 @@ impl Proxy {
         (self.local, self.ip_routes)
     }
 
-    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
     pub fn set_direct_egress(&self, egress: Arc<crate::direct_egress::DirectEgress>) {
         *self.state.direct_egress.write().unwrap() = Some(egress);
     }
@@ -521,7 +521,7 @@ pub(crate) struct Upstream {
     pub(crate) rules: Rules,
     pub(crate) endpoint: RwLock<Endpoint>,
     alternatives: RwLock<Vec<Alternative>>,
-    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
     pub(crate) direct_egress: RwLock<Option<Arc<crate::direct_egress::DirectEgress>>>,
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     renewal_addresses: RwLock<Vec<(String, Vec<SocketAddr>)>>,
@@ -806,7 +806,7 @@ async fn serve(mut client: TcpStream, upstream: Arc<Upstream>) -> io::Result<()>
         authority
     };
 
-    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
     if is_ip_authority(&authority) {
         // Clients that have already resolved a domain to a real IP reach the
         // proxy with only that IP. Reveal the first bytes (TLS SNI or HTTP
@@ -1028,7 +1028,7 @@ fn parse_authority(authority: &str) -> io::Result<(&str, u16)> {
     Ok((host, port))
 }
 
-#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
 fn is_ip_authority(authority: &str) -> bool {
     let Ok((host, _)) = parse_authority(authority) else {
         return false;
@@ -1046,7 +1046,7 @@ async fn open_route(upstream: &Upstream, authority: &str) -> io::Result<RouteStr
     open_route_path(upstream, authority, host, port, path).await
 }
 
-#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
 async fn open_route_sniffed(
     upstream: &Upstream,
     authority: &str,
@@ -1072,9 +1072,9 @@ async fn open_route_path(
 ) -> io::Result<RouteStream> {
     match path {
         Path::Direct => {
-            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
             let egress = upstream.direct_egress.read().unwrap().clone();
-            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
             if let Some(egress) = egress {
                 return egress.connect(direct_host, port).await.map(RouteStream::Direct);
             }
@@ -1095,24 +1095,24 @@ async fn open_route_path(
         .map(|stream| RouteStream::Vpn(Box::new(stream)))
 }
 
-#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
 const SNIFF_SIZE_LIMIT: usize = 16 * 1024;
-#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
 const SNIFF_TIMEOUT: Duration = Duration::from_secs(3);
 
-#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
 struct Sniffed {
     host: Option<String>,
     bytes: Vec<u8>,
 }
 
-#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
 enum Sniff {
     NeedMore,
     Done(Option<String>),
 }
 
-#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
 fn sniff_buffered(bytes: &[u8]) -> Sniffed {
     let host = match inspect_sniff(bytes) {
         Sniff::Done(host) => host,
@@ -1124,7 +1124,7 @@ fn sniff_buffered(bytes: &[u8]) -> Sniffed {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
 async fn sniff_stream(client: &mut TcpStream) -> Sniffed {
     let mut bytes = Vec::new();
     let deadline = Instant::now() + SNIFF_TIMEOUT;
@@ -1150,7 +1150,7 @@ async fn sniff_stream(client: &mut TcpStream) -> Sniffed {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
 fn inspect_sniff(bytes: &[u8]) -> Sniff {
     let Some(&first) = bytes.first() else {
         return Sniff::NeedMore;
@@ -1187,7 +1187,7 @@ fn inspect_sniff(bytes: &[u8]) -> Sniff {
     Sniff::Done(None)
 }
 
-#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
 fn parse_http_host(head: &[u8]) -> Option<String> {
     let text = std::str::from_utf8(head).ok()?;
     for line in text.split("\r\n").skip(1) {
@@ -1214,7 +1214,7 @@ fn parse_http_host(head: &[u8]) -> Option<String> {
     None
 }
 
-#[cfg(any(target_os = "linux", target_os = "windows"))]
+#[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
 fn parse_tls_sni(record: &[u8]) -> Option<String> {
     fn take<'a>(bytes: &'a [u8], pos: &mut usize, len: usize) -> Option<&'a [u8]> {
         let end = pos.checked_add(len)?;
@@ -1390,7 +1390,7 @@ mod http_proxy_tests {
     }
 }
 
-#[cfg(all(test, any(target_os = "linux", target_os = "windows")))]
+#[cfg(all(test, any(target_os = "linux", target_os = "windows", target_os = "macos")))]
 mod sniff_tests {
     use super::*;
 

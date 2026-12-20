@@ -131,11 +131,11 @@ async fn direct_endpoint(
     host: &str,
     port: u16,
 ) -> io::Result<(SocketAddr, UdpSocket)> {
-    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
     let _ = upstream;
-    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
     let egress = upstream.direct_egress.read().unwrap().clone();
-    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
     if let Some(egress) = egress {
         let addresses = egress.resolve(host).await?;
         let ip = *addresses

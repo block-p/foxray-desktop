@@ -1,3 +1,5 @@
+#[path = "firewall_macos.rs"]
+mod firewall;
 use crate::{network, routing};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -16,7 +18,7 @@ use std::{
 };
 use tun2proxy::{ArgDns, Args, CancellationToken};
 
-pub const HELPER_VERSION: &str = "1";
+pub const HELPER_VERSION: &str = "2";
 const HELPER: &str = "/Library/PrivilegedHelperTools/io.github.block-p.foxray.tunnel";
 const STATE_DIR: &str = "/var/run/foxray";
 
@@ -26,6 +28,7 @@ struct StartRequest {
     upstream: SocketAddr,
     bypass: Vec<String>,
     uid: u32,
+    kill_switch: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -46,13 +49,14 @@ impl Tunnel {
     pub fn start(
         local: SocketAddr,
         upstream: SocketAddr,
-        _kill_switch: bool,
+        kill_switch: bool,
         bypass: &[cidr::IpCidr],
         cancelled: &AtomicBool,
     ) -> Result<(Self, Option<network::PublicIp>), String> {
         if !installed() {
             return Err("Set up the macOS tunnel helper first.".into());
         }
+        cleanup_stale_session()?;
         let dir = routing::config_dir()?;
         fs::create_dir_all(&dir)
             .map_err(|e| format!("Could not prepare tunnel control socket: {e}"))?;
@@ -68,11 +72,12 @@ impl Tunnel {
             local,
             upstream,
             bypass: bypass.iter().map(|n| format!("{n:#}")).collect(),
+            kill_switch,
             uid: unsafe { libc::getuid() },
         };
         let payload = serde_json::to_string(&request).map_err(|e| e.to_string())?;
         let launch = format!(
-            "TMPDIR={STATE_DIR} /usr/bin/nohup {HELPER} --tun-helper-ipc {} >/dev/null 2>&1 &",
+            "/usr/bin/install -d -o root -g wheel -m 755 {STATE_DIR} && TMPDIR={STATE_DIR} /usr/bin/nohup {HELPER} --tun-helper-ipc {} >/dev/null 2>&1 &",
             shell_quote(&socket_path.to_string_lossy())
         );
         crate::system_proxy_macos::run_authorized(&[launch])?;
@@ -148,7 +153,7 @@ impl Tunnel {
                 return Err(response.trim().to_owned());
             }
         }
-        Ok(())
+        cleanup_stale_session()
     }
 
     pub fn exited(&mut self) -> bool {
@@ -202,7 +207,7 @@ pub fn install() -> Result<(), String> {
 
 pub fn cleanup_stale_session() -> Result<(), String> {
     let state = Path::new(STATE_DIR).join("tproxy_config_restore_state.json");
-    if !state.exists() && !ipv6_state_path().exists() {
+    if !state.exists() && !ipv6_state_path().exists() && !Path::new(firewall::TOKEN).exists() {
         return Ok(());
     }
     if !installed() {
@@ -212,14 +217,35 @@ pub fn cleanup_stale_session() -> Result<(), String> {
     crate::system_proxy_macos::run_authorized(&[cmd])
 }
 
+fn lock_session() -> Result<std::fs::File, String> {
+    let lock = fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(Path::new(STATE_DIR).join("session.lock"))
+        .map_err(|e| e.to_string())?;
+    if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        return Err("Another Mac tunnel session is active.".into());
+    }
+    Ok(lock)
+}
+
 pub fn cleanup_helper() -> Result<(), String> {
+    let _lock = lock_session()?;
     restore_ipv6_route()?;
+    if !Path::new(STATE_DIR)
+        .join("tproxy_config_restore_state.json")
+        .exists()
+    {
+        return firewall::remove();
+    }
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .map_err(|e| e.to_string())?;
     rt.block_on(tproxy_config::tproxy_remove(None))
-        .map_err(|e| format!("Could not restore macOS routes and DNS: {e}"))
+        .map_err(|e| format!("Could not restore macOS routes and DNS: {e}"))?;
+    firewall::remove()
 }
 
 pub fn helper(args: Vec<String>) -> Result<(), String> {
@@ -248,6 +274,7 @@ pub fn helper(args: Vec<String>) -> Result<(), String> {
     {
         return Err("Invalid tunnel endpoints or caller.".into());
     }
+    let _lock = lock_session()?;
     let stop = CancellationToken::new();
     let mut error_stream = stream.try_clone().map_err(|e| e.to_string())?;
     let rt = tokio::runtime::Builder::new_multi_thread()
@@ -300,6 +327,9 @@ pub fn helper(args: Vec<String>) -> Result<(), String> {
             .proxy_addr(req.local)
             .bypass_ips(&bypass_v4)
             .ipv6_default_route(true);
+        if req.kill_switch {
+            firewall::install(&name, &bypass)?;
+        }
         let state = tproxy_config::tproxy_setup(&routes)
             .await
             .map_err(|e| format!("Could not configure macOS routes and DNS: {e}"))?;
@@ -336,12 +366,16 @@ pub fn helper(args: Vec<String>) -> Result<(), String> {
             }
         });
         let result = tokio::spawn(tun2proxy::run(device, 1500, args, stop.clone())).await;
+        let disconnected = stop.is_cancelled();
         let ipv6_cleanup = restore_ipv6_route();
         let cleanup = tproxy_config::tproxy_remove(Some(state))
             .await
             .map_err(|e| format!("Could not restore macOS routes and DNS: {e}"));
         ipv6_cleanup?;
         cleanup?;
+        if disconnected {
+            firewall::remove()?;
+        }
         result
             .map_err(|e| format!("Tunnel worker failed: {e}"))?
             .map_err(|e| format!("Tunnel worker failed: {e}"))?;
@@ -370,7 +404,16 @@ fn route6(args: &[&str]) -> Result<std::process::Output, String> {
 fn default_ipv6_route() -> Result<(String, String, bool), String> {
     let output = route6(&["-n", "get", "-inet6", "default"])?;
     if !output.status.success() {
-        return Err("macOS has no IPv6 default route to protect.".into());
+        let detail = String::from_utf8_lossy(&output.stderr);
+        if detail.contains("not in table")
+            || detail.contains("not found")
+            || detail.contains("Network is unreachable")
+        {
+            return Ok((String::new(), String::new(), false));
+        }
+        return Err(format!(
+            "Could not inspect the IPv6 default route: {detail}"
+        ));
     }
     let text = String::from_utf8_lossy(&output.stdout);
     let gateway = text
@@ -416,31 +459,37 @@ fn configure_ipv6_route(tunnel: &str, bypass: &[String]) -> Result<(), String> {
         return Err("Another VPN already owns the IPv6 default route.".into());
     }
     let state = Ipv6RouteState {
-        gateway,
+        gateway: gateway.clone(),
         interface,
         scoped,
         tunnel: tunnel.to_owned(),
-        bypass: bypass.to_vec(),
+        bypass: if gateway.is_empty() {
+            Vec::new()
+        } else {
+            bypass.to_vec()
+        },
     };
     let path = ipv6_state_path();
     let bytes = serde_json::to_vec(&state).map_err(|e| e.to_string())?;
     fs::write(&path, bytes)
         .map_err(|e| format!("Could not save IPv6 route recovery state: {e}"))?;
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).map_err(|e| e.to_string())?;
-    let deleted = route6(&["-n", "delete", "-inet6", "default"])?;
-    if !deleted.status.success() {
-        let _ = fs::remove_file(&path);
-        return Err(format!(
-            "Could not replace the IPv6 default route: {}",
-            String::from_utf8_lossy(&deleted.stderr).trim()
-        ));
+    if !state.gateway.is_empty() {
+        let deleted = route6(&["-n", "delete", "-inet6", "default"])?;
+        if !deleted.status.success() {
+            let _ = fs::remove_file(&path);
+            return Err(format!(
+                "Could not replace the IPv6 default route: {}",
+                String::from_utf8_lossy(&deleted.stderr).trim()
+            ));
+        }
     }
     let added = route6(&["-n", "add", "-inet6", "default", "-interface", tunnel]);
     if !added.is_ok_and(|output| output.status.success()) {
         let _ = restore_ipv6_route();
         return Err("Could not route IPv6 through the Foxray tunnel.".into());
     }
-    for network in bypass {
+    for network in &state.bypass {
         let output = route6(&[
             "-n",
             "add",
@@ -503,16 +552,18 @@ fn restore_ipv6_route() -> Result<(), String> {
                 &state.tunnel,
             ]);
         }
-        let mut args = vec!["-n", "add", "-inet6", "default", &state.gateway];
-        if state.scoped {
-            args.extend(["-ifscope", &state.interface]);
-        }
-        let restored = route6(&args)?;
-        if !restored.status.success() {
-            return Err(format!(
-                "Could not restore the previous IPv6 route: {}",
-                String::from_utf8_lossy(&restored.stderr).trim()
-            ));
+        if !state.gateway.is_empty() {
+            let mut args = vec!["-n", "add", "-inet6", "default", &state.gateway];
+            if state.scoped {
+                args.extend(["-ifscope", &state.interface]);
+            }
+            let restored = route6(&args)?;
+            if !restored.status.success() {
+                return Err(format!(
+                    "Could not restore the previous IPv6 route: {}",
+                    String::from_utf8_lossy(&restored.stderr).trim()
+                ));
+            }
         }
     }
     fs::remove_file(path).map_err(|e| format!("Could not remove IPv6 route recovery state: {e}"))

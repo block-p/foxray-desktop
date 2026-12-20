@@ -27,6 +27,8 @@ struct CacheEntry {
 
 #[cfg(target_os = "linux")]
 type Interface = String;
+#[cfg(target_os = "macos")]
+type Interface = std::num::NonZeroU32;
 #[cfg(target_os = "windows")]
 type Interface = u32;
 
@@ -61,6 +63,33 @@ impl DirectEgress {
                 })?;
             let dns_servers = detect_dns_servers(&interface);
             (interface, dns_servers)
+        };
+        #[cfg(target_os = "macos")]
+        let (interface, dns_servers) = {
+            let output = std::process::Command::new("/sbin/route")
+                .args([
+                    "-n",
+                    "get",
+                    if upstream.is_ipv4() {
+                        "-inet"
+                    } else {
+                        "-inet6"
+                    },
+                    &upstream.ip().to_string(),
+                ])
+                .output()
+                .map_err(|e| e.to_string())?;
+            let route = String::from_utf8_lossy(&output.stdout);
+            let name = route
+                .lines()
+                .find_map(|line| line.trim().strip_prefix("interface:"))
+                .map(str::trim)
+                .filter(|name| !name.starts_with("utun") && *name != "lo0")
+                .ok_or("Could not identify the physical interface for direct rules.")?;
+            let name = std::ffi::CString::new(name).map_err(|e| e.to_string())?;
+            let index = std::num::NonZeroU32::new(unsafe { libc::if_nametoindex(name.as_ptr()) })
+                .ok_or("The physical network interface is unavailable.")?;
+            (index, parse_resolv_conf("/etc/resolv.conf"))
         };
         Ok(Self {
             interface,
@@ -99,11 +128,11 @@ impl DirectEgress {
         socket.set_nonblocking(true)?;
         match socket.connect(&target.into()) {
             Ok(()) => {}
-            #[cfg(target_os = "linux")]
+            #[cfg(unix)]
             Err(error)
                 if error.kind() == io::ErrorKind::WouldBlock
                     || error.raw_os_error() == Some(libc::EINPROGRESS) => {}
-            #[cfg(not(target_os = "linux"))]
+            #[cfg(not(unix))]
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
             Err(error) => return Err(error),
         }
@@ -274,11 +303,20 @@ fn bind_interface(socket: &Socket, interface: &Interface, _ipv6: bool) -> io::Re
     socket.bind_device(Some(interface.as_bytes()))
 }
 
+#[cfg(target_os = "macos")]
+fn bind_interface(socket: &Socket, interface: &Interface, ipv6: bool) -> io::Result<()> {
+    if ipv6 {
+        socket.bind_device_by_index_v6(Some(*interface))
+    } else {
+        socket.bind_device_by_index_v4(Some(*interface))
+    }
+}
+
 #[cfg(target_os = "windows")]
 fn bind_interface(socket: &Socket, interface: &Interface, ipv6: bool) -> io::Result<()> {
     use std::os::windows::io::AsRawSocket;
     use windows_sys::Win32::Networking::WinSock::{
-        IPPROTO_IP, IPPROTO_IPV6, IPV6_UNICAST_IF, IP_UNICAST_IF, setsockopt,
+        IP_UNICAST_IF, IPPROTO_IP, IPPROTO_IPV6, IPV6_UNICAST_IF, setsockopt,
     };
     // IP_UNICAST_IF takes the IPv4 interface index in network byte order;
     // IPV6_UNICAST_IF takes the IPv6 interface index in host byte order.
@@ -330,7 +368,7 @@ fn detect_dns_servers(interface: &str) -> Vec<SocketAddr> {
     servers
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn parse_resolv_conf(path: &str) -> Vec<SocketAddr> {
     let Ok(contents) = std::fs::read_to_string(path) else {
         return Vec::new();
@@ -473,9 +511,7 @@ fn socket_address(
     address: *const windows_sys::Win32::Networking::WinSock::SOCKADDR,
     length: i32,
 ) -> Option<IpAddr> {
-    use windows_sys::Win32::Networking::WinSock::{
-        AF_INET, AF_INET6, SOCKADDR_IN, SOCKADDR_IN6,
-    };
+    use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6, SOCKADDR_IN, SOCKADDR_IN6};
     if address.is_null() || length < 2 {
         return None;
     }

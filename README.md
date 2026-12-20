@@ -1,6 +1,6 @@
 # Foxray Rust
 
-برنامهٔ دسکتاپ Rust و GPUI برای اتصال به سرورهای Firefox VPN در Linux، Windows و macOS. حالت Tunnel روی Linux و Windows در دسترس است؛ macOS فعلاً از Proxy mode استفاده می‌کند.
+برنامهٔ دسکتاپ Rust و GPUI برای اتصال به سرورهای Firefox VPN در Linux، Windows و macOS. حالت Tunnel روی هر سه سیستم در دسترس است.
 
 ## استفاده
 
@@ -17,7 +17,7 @@
   ```powershell
   & "$env:LOCALAPPDATA\Programs\Foxray\Foxray.exe" --tunnel-diagnose
   ```
-- macOS در این نسخه از Proxy mode استفاده می‌کند. Kill Switch و اجرای برنامهٔ منتخب در شبکهٔ جدا فعلاً Linux-only هستند.
+- **Tunnel mode در macOS** روی Apple Silicon از رابط شبکهٔ `utun` استفاده می‌کند. در صفحهٔ اصلی یا Settings، **Tunnel** را انتخاب کنید و برای نصب helper و شروع اتصال، درخواست مدیر سیستم را تأیید کنید. **Kill Switch** در Routing از فایروال PF استفاده می‌کند. اجرای برنامه در شبکهٔ ایزوله مختص لینوکس است.
 
 Overview مکان حدودی و نام شبکهٔ مالک IP را نشان می‌دهد. این اطلاعات محل دقیق یا نام قطعی ساختمان دیتاسنتر را مشخص نمی‌کند. سرعت، نرخ فعلی آپلود و دانلود است. هنگام اتصال، شمارش به ترافیک عبوری از موتور Foxray محدود است و حجم همان نشست نیز نمایش داده می‌شود. در حالت قطع اتصال نرخ رابط پیش‌فرض لینوکس نمایش داده می‌شود.
 
