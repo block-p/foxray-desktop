@@ -7,7 +7,7 @@ license = "MIT"
 
 [dependencies]
 gpui = { package = "gpui-ce", version = "0.2.2" }
-gpui_platform = { package = "gpui_ce_platform", version = "0.1", features = ["wayland"] }
+gpui_platform = { package = "gpui_ce_platform", version = "0.1", features = ["wayland", "font-kit"] }
 base64 = "0.22"
 hkdf = "0.12"
 hmac = "0.12"
@@ -45,6 +45,3 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_Shel
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = "0.2"
 tproxy-config = { version = "7", default-features = false, features = ["unsafe-state-file"] }
-
-[patch.crates-io]
-gpui_ce_macos = { path = "vendor/gpui_ce_macos" }

@@ -147,13 +147,7 @@ impl Drop for SystemProxy {
     }
 }
 
-#[cfg(target_os = "macos")]
-const FONT_SANS: &str = "Helvetica Neue";
-#[cfg(target_os = "macos")]
-const FONT_MONO: &str = "Menlo";
-#[cfg(not(target_os = "macos"))]
 const FONT_SANS: &str = "Space Grotesk";
-#[cfg(not(target_os = "macos"))]
 const FONT_MONO: &str = "IBM Plex Mono";
 
 const BACKGROUND: u32 = 0x0B0D0C;
@@ -4354,17 +4348,14 @@ fn main() {
         .with_assets(icons::Assets)
         .with_quit_mode(gpui::QuitMode::Explicit)
         .run(move |cx: &mut App| {
-            #[cfg(not(target_os = "macos"))]
-            {
-                let fonts: Vec<std::borrow::Cow<'static, [u8]>> = vec![
-                    std::borrow::Cow::Borrowed(&include_bytes!("../assets/fonts/SpaceGrotesk-Regular.ttf")[..]),
-                    std::borrow::Cow::Borrowed(&include_bytes!("../assets/fonts/SpaceGrotesk-Medium.ttf")[..]),
-                    std::borrow::Cow::Borrowed(&include_bytes!("../assets/fonts/SpaceGrotesk-Bold.ttf")[..]),
-                    std::borrow::Cow::Borrowed(&include_bytes!("../assets/fonts/IBMPlexMono-Regular.ttf")[..]),
-                    std::borrow::Cow::Borrowed(&include_bytes!("../assets/fonts/IBMPlexMono-Medium.ttf")[..]),
-                ];
-                let _ = cx.text_system().add_fonts(fonts);
-            }
+            let fonts: Vec<std::borrow::Cow<'static, [u8]>> = vec![
+                std::borrow::Cow::Borrowed(&include_bytes!("../assets/fonts/SpaceGrotesk-Regular.ttf")[..]),
+                std::borrow::Cow::Borrowed(&include_bytes!("../assets/fonts/SpaceGrotesk-Medium.ttf")[..]),
+                std::borrow::Cow::Borrowed(&include_bytes!("../assets/fonts/SpaceGrotesk-Bold.ttf")[..]),
+                std::borrow::Cow::Borrowed(&include_bytes!("../assets/fonts/IBMPlexMono-Regular.ttf")[..]),
+                std::borrow::Cow::Borrowed(&include_bytes!("../assets/fonts/IBMPlexMono-Medium.ttf")[..]),
+            ];
+            let _ = cx.text_system().add_fonts(fonts);
             cx.bind_keys([gpui::KeyBinding::new("escape", NavigateBack, None)]);
             #[cfg(target_os = "linux")]
             let (sender, receiver) = std::sync::mpsc::channel();
