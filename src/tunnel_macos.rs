@@ -458,6 +458,23 @@ fn configure_ipv6_route(tunnel: &str, bypass: &[String]) -> Result<(), String> {
     }
     // More-specific routes capture global IPv6 without removing a physical
     // default (which can be absent, interface-only, or scoped on macOS).
+    let address = Command::new("/sbin/ifconfig")
+        .args([
+            tunnel,
+            "inet6",
+            "fd7b:fb1d:fa12::2",
+            "prefixlen",
+            "64",
+            "alias",
+        ])
+        .output()
+        .map_err(|e| e.to_string())?;
+    if !address.status.success() {
+        return Err(format!(
+            "Could not assign an IPv6 address to {tunnel}: {}",
+            String::from_utf8_lossy(&address.stderr).trim()
+        ));
+    }
     let original = route6(&["-n", "get", "-inet6", "default"])?;
     let listing = String::from_utf8_lossy(&original.stdout);
     let gateway = listing

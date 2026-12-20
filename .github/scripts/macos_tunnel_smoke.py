@@ -13,6 +13,7 @@ state = Path("/var/run/foxray")
 state.mkdir(mode=0o755, exist_ok=True)
 env = dict(os.environ, TMPDIR=str(state))
 test_ip = "203.0.113.12"
+test_ipv6 = "2001:db8::12"
 
 
 def line(conn):
@@ -20,14 +21,22 @@ def line(conn):
         return reader.readline().decode().strip()
 
 
-def mock_server(server):
+def mock_server(server, target):
     conn, _ = server.accept()
     with conn, conn.makefile("rb") as reader:
         assert reader.read(1) == b"\x05"
         reader.read(reader.read(1)[0])
         conn.sendall(b"\x05\x00")
-        assert reader.read(4) == b"\x05\x01\x00\x01"
-        assert socket.inet_ntoa(reader.read(4)) == test_ip
+        assert reader.read(3) == b"\x05\x01\x00"
+        atyp = reader.read(1)[0]
+        if atyp == 3:
+            destination = reader.read(reader.read(1)[0]).decode()
+        elif atyp == 1:
+            destination = socket.inet_ntoa(reader.read(4))
+        else:
+            assert atyp == 4
+            destination = socket.inet_ntop(socket.AF_INET6, reader.read(16))
+        assert destination == target, destination
         reader.read(2)
         conn.sendall(b"\x05\x00\x00\x01" + bytes(6))
         assert reader.read(4) == b"ping"
@@ -61,10 +70,11 @@ with tempfile.TemporaryDirectory(dir="/tmp") as tmp, socket.socket() as socks:
                     ready = line(conn)
                     assert ready.startswith("READY utun"), ready
                     assert route() == ready.split()[1]
-                    threading.Thread(target=mock_server, args=(socks,), daemon=True).start()
-                    with socket.create_connection((test_ip, 8080), timeout=10) as client:
-                        client.sendall(b"ping")
-                        assert client.makefile("rb").read(4) == b"pong"
+                    for target in (test_ip, test_ipv6):
+                        threading.Thread(target=mock_server, args=(socks, target), daemon=True).start()
+                        with socket.create_connection((target, 8080), timeout=10) as client:
+                            client.sendall(b"ping")
+                            assert client.makefile("rb").read(4) == b"pong"
                     conn.shutdown(socket.SHUT_WR)
                     assert line(conn) == "STOPPED"
                 assert helper.wait(timeout=20) == 0
