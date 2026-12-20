@@ -1,5 +1,5 @@
 use cidr::IpCidr;
-use std::{net::{IpAddr, SocketAddr}, os::windows::ffi::OsStrExt, ptr};
+use std::{net::{IpAddr, SocketAddr}, os::windows::ffi::OsStrExt, path::Path, ptr};
 use windows_sys::{
     Win32::{
         Foundation::HANDLE,
@@ -28,15 +28,25 @@ pub struct KillSwitch {
     active: bool,
 }
 impl KillSwitch {
+    #[cfg(test)]
     pub fn install(interface: &str, bypass: &[IpCidr], vpn_endpoints: &[SocketAddr]) -> Result<Self, String> {
-        Self::install_policy(interface, bypass, vpn_endpoints, true)
+        Self::install_for(interface, bypass, vpn_endpoints, None)
     }
 
+    pub fn install_for(interface: &str, bypass: &[IpCidr], vpn_endpoints: &[SocketAddr], client_exe: Option<&Path>) -> Result<Self, String> {
+        Self::install_policy(interface, bypass, vpn_endpoints, true, client_exe)
+    }
+
+    #[cfg(test)]
     pub fn install_dns_protection(interface: &str) -> Result<Self, String> {
-        Self::install_policy(interface, &[], &[], false)
+        Self::install_dns_protection_for(interface, None)
     }
 
-    fn install_policy(interface: &str, bypass: &[IpCidr], vpn_endpoints: &[SocketAddr], block_all: bool) -> Result<Self, String> {
+    pub fn install_dns_protection_for(interface: &str, client_exe: Option<&Path>) -> Result<Self, String> {
+        Self::install_policy(interface, &[], &[], false, client_exe)
+    }
+
+    fn install_policy(interface: &str, bypass: &[IpCidr], vpn_endpoints: &[SocketAddr], block_all: bool, client_exe: Option<&Path>) -> Result<Self, String> {
         let session = FWPM_SESSION0 { flags: if block_all { 0 } else { FWPM_SESSION_FLAG_DYNAMIC }, ..Default::default() };
         let mut engine = ptr::null_mut();
         check(
@@ -56,7 +66,7 @@ impl KillSwitch {
             unsafe { FwpmTransactionBegin0(engine, 0) },
             "Starting a firewall transaction",
         )?;
-        let result = guard.configure(interface, bypass, vpn_endpoints, block_all);
+        let result = guard.configure(interface, bypass, vpn_endpoints, block_all, client_exe);
         if let Err(error) = result {
             unsafe {
                 FwpmTransactionAbort0(engine);
@@ -71,7 +81,7 @@ impl KillSwitch {
         Ok(guard)
     }
 
-    fn configure(&self, interface: &str, bypass: &[IpCidr], vpn_endpoints: &[SocketAddr], block_all: bool) -> Result<(), String> {
+    fn configure(&self, interface: &str, bypass: &[IpCidr], vpn_endpoints: &[SocketAddr], block_all: bool, client_exe: Option<&Path>) -> Result<(), String> {
         if block_all {
             cleanup_static_policy_objects(self.engine)?;
         }
@@ -105,7 +115,10 @@ impl KillSwitch {
             "Finding the VPN interface for the firewall",
         )?;
         let mut luid_value = unsafe { luid.Value };
-        let exe = std::env::current_exe().map_err(|error| error.to_string())?;
+        let exe = match client_exe {
+            Some(exe) if !exe.as_os_str().is_empty() => exe.to_path_buf(),
+            _ => std::env::current_exe().map_err(|error| error.to_string())?,
+        };
         let path: Vec<u16> = exe.as_os_str().encode_wide().chain(Some(0)).collect();
         let mut app_id: *mut FWP_BYTE_BLOB = ptr::null_mut();
         check(

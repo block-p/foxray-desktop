@@ -1,21 +1,82 @@
 use crate::network;
 use std::{
+    ffi::c_void,
+    fs,
     io::{self, BufRead, BufReader, Read, Write},
     net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream},
-    process::Command,
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
     sync::{
-        atomic::{AtomicBool, Ordering},
-        mpsc,
+        atomic::{AtomicBool, AtomicPtr, AtomicU32, AtomicU64, Ordering},
+        mpsc, Mutex,
     },
     thread,
     time::{Duration, Instant},
 };
 use tun2proxy::{ArgDns, Args, CancellationToken, ProxyParameters};
+use windows_sys::Win32::{
+    Foundation::{
+        CloseHandle, ERROR_SERVICE_ALREADY_RUNNING, ERROR_SERVICE_DOES_NOT_EXIST,
+        ERROR_SERVICE_EXISTS, ERROR_SERVICE_NOT_ACTIVE, GetLastError, WAIT_OBJECT_0,
+    },
+    System::{
+        Services::{
+            ChangeServiceConfig2W, ChangeServiceConfigW, CloseServiceHandle, ControlService,
+            CreateServiceW, OpenSCManagerW, OpenServiceW, QueryServiceStatusEx,
+            RegisterServiceCtrlHandlerExW, SC_HANDLE, SC_MANAGER_CONNECT,
+            SC_MANAGER_CREATE_SERVICE, SC_STATUS_PROCESS_INFO, SERVICE_ACCEPT_SHUTDOWN,
+            SERVICE_ACCEPT_STOP, SERVICE_AUTO_START, SERVICE_CHANGE_CONFIG,
+            SERVICE_CONFIG_DESCRIPTION, SERVICE_CONTROL_INTERROGATE, SERVICE_CONTROL_SHUTDOWN,
+            SERVICE_CONTROL_STOP, SERVICE_DESCRIPTIONW, SERVICE_ERROR_NORMAL, SERVICE_QUERY_CONFIG,
+            SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START, SERVICE_START_PENDING,
+            SERVICE_STATUS, SERVICE_STATUS_PROCESS, SERVICE_STOP, SERVICE_STOPPED,
+            SERVICE_STOP_PENDING, SERVICE_TABLE_ENTRYW, SERVICE_WIN32_OWN_PROCESS, SetServiceStatus,
+            StartServiceCtrlDispatcherW, StartServiceW,
+        },
+        Threading::{
+            OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+            WaitForSingleObject,
+        },
+    },
+    UI::{
+        Shell::{
+            IsUserAnAdmin, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW,
+        },
+        WindowsAndMessaging::SW_HIDE,
+    },
+};
 
 const WINTUN_DLL: &[u8] = include_bytes!("../assets/wintun/wintun.dll");
 const TUN_GATEWAY: Ipv4Addr = Ipv4Addr::new(172, 31, 255, 1);
 const TUN_ADDRESS: Ipv4Addr = Ipv4Addr::new(172, 31, 255, 2);
 const TUN_NETMASK: Ipv4Addr = Ipv4Addr::new(255, 255, 255, 252);
+
+pub const HELPER_VERSION: &str = "1";
+const HELPER_PORT: u16 = 47653;
+const SERVICE_NAME: &str = "FoxrayTunnel";
+const SERVICE_DISPLAY_NAME: &str = "Foxray Tunnel Helper";
+const HELPER_EXE_NAME: &str = "foxray-helper.exe";
+
+static SERVICE_CONFIG_PATH: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+static SERVICE_SHUTDOWN: AtomicBool = AtomicBool::new(false);
+static SERVICE_STATE: AtomicU32 = AtomicU32::new(SERVICE_STOPPED);
+static SERVICE_STATUS_HANDLE_VALUE: AtomicPtr<c_void> = AtomicPtr::new(std::ptr::null_mut());
+static NEXT_CONNECTION_ID: AtomicU64 = AtomicU64::new(1);
+static ACTIVE_CONNECTIONS: Mutex<Vec<(u64, TcpStream)>> = Mutex::new(Vec::new());
+
+#[derive(serde::Deserialize)]
+struct HelperConfig {
+    token: String,
+}
+
+struct TunnelRequest {
+    local: SocketAddr,
+    upstream: SocketAddr,
+    bypass: Vec<cidr::IpCidr>,
+    kill_switch: bool,
+    firewall_bypass: Vec<cidr::IpCidr>,
+    vpn_endpoints: Vec<SocketAddr>,
+}
 
 pub struct Tunnel {
     control: Option<TcpStream>,
@@ -35,68 +96,40 @@ impl Tunnel {
         if !upstream.is_ipv4() {
             return Err("System tunnel needs an IPv4 Mozilla VPN server endpoint.".into());
         }
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
-            .map_err(|error| format!("Could not prepare the elevated tunnel: {error}"))?;
-        listener
-            .set_nonblocking(true)
-            .map_err(|error| format!("Could not prepare the elevated tunnel: {error}"))?;
-        let port = listener
-            .local_addr()
-            .map_err(|error| error.to_string())?
-            .port();
-        let token = format!("{:032x}", rand::random::<u128>());
-        crate::logfile::note("windows tunnel: requesting administrator rights");
-        let launch_token = token.clone();
-        let (launch_tx, launch_rx) = mpsc::sync_channel(1);
-        thread::spawn(move || {
-            let _ = launch_tx.send(launch_elevated_helper(port, &launch_token));
-        });
-
-        let deadline = Instant::now() + Duration::from_secs(60);
-        let mut expected_pid = None;
+        crate::logfile::note("windows tunnel: connecting to the helper service");
+        let config = read_helper_config(&helper_config_path()?)
+            .map_err(|_| "Install the system tunnel helper to use Tunnel mode.".to_owned())?;
+        cleanup_stale_session()?;
+        let endpoint = SocketAddr::from((Ipv4Addr::LOCALHOST, HELPER_PORT));
+        let connect_deadline = Instant::now() + Duration::from_secs(5);
         let mut control = loop {
             if cancelled.load(Ordering::Relaxed) {
                 return Err("Connection cancelled.".into());
             }
-            if expected_pid.is_none() {
-                match launch_rx.try_recv() {
-                    Ok(Ok(pid)) => expected_pid = Some(pid),
-                    Ok(Err(error)) => return Err(error),
-                    Err(mpsc::TryRecvError::Empty) => {},
-                    Err(mpsc::TryRecvError::Disconnected) => return Err("Could not start the Windows tunnel helper.".into()),
-                }
-            }
-            if Instant::now() >= deadline {
-                crate::logfile::note("windows tunnel: the elevated helper never connected");
-                return Err("Windows tunnel permission request timed out or was cancelled.".into());
-            }
-            match listener.accept() {
-                Ok((stream, _)) => {
-                    stream
-                        .set_read_timeout(Some(Duration::from_secs(1)))
-                        .map_err(|error| error.to_string())?;
-                    let mut reader = BufReader::new(stream.try_clone().map_err(|e| e.to_string())?);
-                    let mut supplied = String::new();
-                    if read_limited_line(&mut reader, &mut supplied).is_ok() && supplied.trim() == token {
-                        if expected_pid.is_none() {
-                            expected_pid = Some(launch_rx.recv_timeout(Duration::from_secs(5))
-                                .map_err(|_| "Could not identify the Windows tunnel helper.")??);
-                        }
-                        if peer_process_id(&stream) == expected_pid {
-                            break stream;
-                        }
-                    }
-                }
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+            match TcpStream::connect_timeout(&endpoint, Duration::from_secs(1)) {
+                Ok(stream) => break stream,
+                Err(_) if Instant::now() < connect_deadline => {
                     thread::sleep(Duration::from_millis(100));
                 }
-                Err(error) => {
-                    return Err(format!("Could not start Windows tunnel helper: {error}"));
+                Err(_) => {
+                    return Err(
+                        "Windows tunnel helper service is not running. Set up the system tunnel helper and try again."
+                            .into(),
+                    );
                 }
             }
         };
+        control
+            .set_write_timeout(Some(Duration::from_secs(10)))
+            .map_err(|error| error.to_string())?;
+        control
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .map_err(|error| error.to_string())?;
 
-        let bypass = bypass.iter().map(|network| format!("{network:#}")).collect::<Vec<_>>();
+        let bypass = bypass
+            .iter()
+            .map(|network| format!("{network:#}"))
+            .collect::<Vec<_>>();
         let payload = serde_json::json!({
             "local": local.to_string(),
             "upstream": upstream.to_string(),
@@ -105,21 +138,21 @@ impl Tunnel {
             "firewall_bypass": firewall_bypass.iter().map(|network| format!("{network:#}")).collect::<Vec<_>>(),
             "vpn_endpoints": vpn_endpoints.iter().map(ToString::to_string).collect::<Vec<_>>(),
         });
+        writeln!(control, "{}", config.token).map_err(|error| error.to_string())?;
         writeln!(control, "{payload}").map_err(|error| error.to_string())?;
         control.flush().map_err(|error| error.to_string())?;
 
         control
             .set_read_timeout(Some(Duration::from_millis(250)))
-            .map_err(|e| e.to_string())?;
+            .map_err(|error| error.to_string())?;
+        let deadline = Instant::now() + Duration::from_secs(60);
         let mut response = Vec::new();
         while !response.ends_with(b"\n") {
             if cancelled.load(Ordering::Relaxed) {
                 return Err("Connection cancelled.".into());
             }
             if Instant::now() >= deadline || response.len() >= 16_384 {
-                return Err(
-                    "Windows system tunnel did not respond. Check the administrator prompt.".into(),
-                );
+                return Err("Windows system tunnel did not respond.".into());
             }
             let mut byte = [0u8; 1];
             match control.read(&mut byte) {
@@ -197,7 +230,7 @@ impl Tunnel {
                         .to_owned())
                 }
             });
-        response.or_else(|error| cleanup_after_helper_exit().map_err(|cleanup| format!("{error} {cleanup}")))
+        response
     }
 
     pub fn exited(&mut self) -> bool {
@@ -323,68 +356,763 @@ mod ipc_tests {
     }
 }
 
-fn launch_elevated_helper(port: u16, token: &str) -> Result<u32, String> {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::{Foundation::CloseHandle, System::Threading::GetProcessId,
-        UI::{Shell::{ShellExecuteExW, SHELLEXECUTEINFOW, SEE_MASK_NOCLOSEPROCESS}, WindowsAndMessaging::SW_HIDE}};
+fn wide(value: &str) -> Vec<u16> {
+    value.encode_utf16().chain(Some(0)).collect()
+}
 
+fn helper_dir() -> Result<PathBuf, String> {
+    let base = std::env::var_os("ProgramFiles")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"));
+    Ok(base.join("Foxray"))
+}
+
+fn helper_exe() -> Result<PathBuf, String> {
+    Ok(helper_dir()?.join(HELPER_EXE_NAME))
+}
+
+fn helper_config_path() -> Result<PathBuf, String> {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .ok_or("Could not find the current user's local app data directory.")?;
+    Ok(PathBuf::from(base).join("Foxray").join("tunnel-helper.json"))
+}
+
+fn valid_token(token: &str) -> bool {
+    token.len() == 32 && token.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+fn read_helper_config(path: &Path) -> Result<HelperConfig, String> {
+    let bytes = fs::read(path).map_err(|error| format!("Could not read the tunnel helper setup: {error}"))?;
+    if bytes.len() > 4096 {
+        return Err("The tunnel helper setup file was invalid.".into());
+    }
+    let value: serde_json::Value = serde_json::from_slice(&bytes)
+        .map_err(|_| "The tunnel helper setup file was invalid.".to_owned())?;
+    let token = value["token"]
+        .as_str()
+        .filter(|token| valid_token(token))
+        .ok_or("The tunnel helper setup file was invalid.")?;
+    Ok(HelperConfig { token: token.to_owned() })
+}
+
+fn prepare_helper_config() -> Result<PathBuf, String> {
+    let path = helper_config_path()?;
+    if read_helper_config(&path).is_ok() {
+        return Ok(path);
+    }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|error| format!("Could not prepare the tunnel helper setup: {error}"))?;
+    }
+    let token = format!("{:032x}", rand::random::<u128>());
+    let bytes = serde_json::to_vec(&serde_json::json!({"version": 1, "token": token}))
+        .map_err(|error| error.to_string())?;
+    fs::write(&path, bytes)
+        .map_err(|error| format!("Could not save the tunnel helper setup: {error}"))?;
+    Ok(path)
+}
+
+fn token_matches(expected: &HelperConfig, supplied: &str) -> bool {
+    let expected = expected.token.as_bytes();
+    let supplied = supplied.trim().as_bytes();
+    if expected.len() != supplied.len() || expected.len() != 32 {
+        return false;
+    }
+    let mut difference = 0u8;
+    for (left, right) in expected.iter().zip(supplied) {
+        difference |= left ^ right;
+    }
+    difference == 0
+}
+
+struct ServiceHandle(SC_HANDLE);
+
+impl ServiceHandle {
+    fn new(handle: SC_HANDLE, context: &str) -> Result<Self, String> {
+        if handle.is_null() {
+            Err(format!("{context}: {}", std::io::Error::last_os_error()))
+        } else {
+            Ok(Self(handle))
+        }
+    }
+    fn raw(&self) -> SC_HANDLE {
+        self.0
+    }
+}
+
+impl Drop for ServiceHandle {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { CloseServiceHandle(self.0) };
+        }
+    }
+}
+
+fn service_running() -> bool {
+    let Ok(scm) = ServiceHandle::new(
+        unsafe { OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT) },
+        "Opening the Windows service manager",
+    ) else {
+        return false;
+    };
+    let name = wide(SERVICE_NAME);
+    let Ok(service) = ServiceHandle::new(
+        unsafe { OpenServiceW(scm.raw(), name.as_ptr(), SERVICE_QUERY_STATUS) },
+        "Opening the Windows tunnel helper service",
+    ) else {
+        return false;
+    };
+    let mut status: SERVICE_STATUS_PROCESS = unsafe { std::mem::zeroed() };
+    let mut needed = 0u32;
+    let ok = unsafe {
+        QueryServiceStatusEx(
+            service.raw(),
+            SC_STATUS_PROCESS_INFO,
+            (&mut status as *mut SERVICE_STATUS_PROCESS).cast(),
+            std::mem::size_of::<SERVICE_STATUS_PROCESS>() as u32,
+            &mut needed,
+        )
+    };
+    ok != 0 && status.dwCurrentState == SERVICE_RUNNING
+}
+
+fn config_ready() -> bool {
+    helper_config_path()
+        .ok()
+        .and_then(|path| read_helper_config(&path).ok())
+        .is_some()
+}
+
+pub fn ready() -> bool {
+    service_running() && config_ready()
+}
+
+pub fn installed() -> bool {
+    if !ready() {
+        return false;
+    }
+    let Ok(exe) = helper_exe() else {
+        return false;
+    };
+    let Ok(output) = Command::new(exe)
+        .arg("--tun-helper-version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return false;
+    };
+    output.status.success() && String::from_utf8_lossy(&output.stdout).trim() == HELPER_VERSION
+}
+
+pub fn install() -> Result<(), String> {
+    let config = prepare_helper_config()?;
+    let result_path = config
+        .parent()
+        .ok_or("Could not locate the tunnel helper setup folder.")?
+        .join("tunnel-helper-install.txt");
+    let _ = fs::remove_file(&result_path);
     let exe = std::env::current_exe().map_err(|error| error.to_string())?;
-    let verb: Vec<u16> = "runas\0".encode_utf16().collect();
-    let exe: Vec<u16> = exe.as_os_str().encode_wide().chain(Some(0)).collect();
-    let params: Vec<u16> = format!("--tun-helper-ipc {port} {token} {}\0", std::process::id())
-        .encode_utf16()
-        .collect();
+    let params = format!(
+        "\"--tun-helper-install\" \"{}\" \"{}\"",
+        config.display(),
+        result_path.display()
+    );
+    use std::os::windows::ffi::OsStrExt;
+    let verb = wide("runas");
+    let exe_wide: Vec<u16> = exe.as_os_str().encode_wide().chain(Some(0)).collect();
+    let params_wide = wide(&params);
     let mut execute = SHELLEXECUTEINFOW {
         cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
         fMask: SEE_MASK_NOCLOSEPROCESS,
         lpVerb: verb.as_ptr(),
-        lpFile: exe.as_ptr(),
-        lpParameters: params.as_ptr(),
+        lpFile: exe_wide.as_ptr(),
+        lpParameters: params_wide.as_ptr(),
         nShow: SW_HIDE,
         ..Default::default()
     };
     if unsafe { ShellExecuteExW(&mut execute) } == 0 || execute.hProcess.is_null() {
         return Err(
-            "Windows administrator permission was declined or the helper could not start.".into(),
+            "Windows administrator permission was declined or the tunnel helper installer could not start."
+                .into(),
         );
     }
-    let pid = unsafe { GetProcessId(execute.hProcess) };
-    unsafe { CloseHandle(execute.hProcess); }
-    if pid == 0 { return Err("Could not identify the Windows tunnel helper.".into()); }
-    Ok(pid)
+    let waited = unsafe { WaitForSingleObject(execute.hProcess, 180_000) };
+    let mut exit_code = u32::MAX;
+    let got_code = unsafe {
+        windows_sys::Win32::System::Threading::GetExitCodeProcess(execute.hProcess, &mut exit_code)
+    };
+    unsafe { CloseHandle(execute.hProcess) };
+    let result = fs::read_to_string(&result_path).unwrap_or_default();
+    let _ = fs::remove_file(&result_path);
+    if waited != WAIT_OBJECT_0 || got_code == 0 {
+        return Err("Windows tunnel helper setup did not finish.".into());
+    }
+    if exit_code == 0 && installed() {
+        return Ok(());
+    }
+    let message = result.trim();
+    if !message.is_empty() && message != "OK" {
+        Err(message.to_owned())
+    } else if exit_code != 0 {
+        Err("Windows tunnel helper setup failed.".into())
+    } else {
+        Err("The Windows tunnel helper was installed but did not start.".into())
+    }
 }
 
-fn cleanup_after_helper_exit() -> Result<(), String> {
-    use std::{os::windows::ffi::OsStrExt, time::Duration};
-    use windows_sys::Win32::{
-        Foundation::{CloseHandle, WAIT_OBJECT_0},
-        System::Threading::{GetExitCodeProcess, WaitForSingleObject},
-        UI::{Shell::{ShellExecuteExW, SHELLEXECUTEINFOW, SEE_MASK_NOCLOSEPROCESS}, WindowsAndMessaging::SW_HIDE},
+fn query_service_state(service: SC_HANDLE) -> Result<(u32, u32), String> {
+    let mut status: SERVICE_STATUS_PROCESS = unsafe { std::mem::zeroed() };
+    let mut needed = 0u32;
+    let ok = unsafe {
+        QueryServiceStatusEx(
+            service,
+            SC_STATUS_PROCESS_INFO,
+            (&mut status as *mut SERVICE_STATUS_PROCESS).cast(),
+            std::mem::size_of::<SERVICE_STATUS_PROCESS>() as u32,
+            &mut needed,
+        )
     };
-    let exe = std::env::current_exe().map_err(|error| error.to_string())?;
-    let verb: Vec<u16> = "runas\0".encode_utf16().collect();
-    let exe: Vec<u16> = exe.as_os_str().encode_wide().chain(Some(0)).collect();
-    let params: Vec<u16> = "--tun-helper-cleanup\0".encode_utf16().collect();
-    let mut execute = SHELLEXECUTEINFOW {
-        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
-        fMask: SEE_MASK_NOCLOSEPROCESS,
-        lpVerb: verb.as_ptr(),
-        lpFile: exe.as_ptr(),
-        lpParameters: params.as_ptr(),
-        nShow: SW_HIDE,
-        ..Default::default()
-    };
-    if unsafe { ShellExecuteExW(&mut execute) } == 0 || execute.hProcess.is_null() {
-        return Err("Windows kept Kill Switch protection active. Approve Foxray cleanup when disconnecting.".into());
+    if ok == 0 {
+        return Err(format!(
+            "Could not read the Windows tunnel helper service status: {}",
+            std::io::Error::last_os_error()
+        ));
     }
-    let waited = unsafe { WaitForSingleObject(execute.hProcess, Duration::from_secs(40).as_millis() as u32) };
-    let mut exit_code = u32::MAX;
-    let got_code = unsafe { GetExitCodeProcess(execute.hProcess, &mut exit_code) };
-    unsafe { CloseHandle(execute.hProcess) };
-    if waited == WAIT_OBJECT_0 && got_code != 0 && exit_code == 0 {
-        Ok(())
+    Ok((status.dwCurrentState, status.dwWin32ExitCode))
+}
+
+fn wait_service_state(
+    service: SC_HANDLE,
+    wanted: u32,
+    timeout: Duration,
+    action: &str,
+) -> Result<(), String> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let (state, exit_code) = query_service_state(service)?;
+        if state == wanted {
+            return Ok(());
+        }
+        if wanted == SERVICE_RUNNING && state == SERVICE_STOPPED {
+            return Err(format!(
+                "The Windows tunnel helper service stopped during startup (error {exit_code})."
+            ));
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "Timed out waiting for the Windows tunnel helper service to {action}."
+            ));
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+pub fn install_elevated(config_path: &Path) -> Result<(), String> {
+    if unsafe { IsUserAnAdmin() } == 0 {
+        return Err("Administrator permission is required to set up the Windows tunnel helper.".into());
+    }
+    read_helper_config(config_path)?;
+    let helper = helper_exe()?;
+    let dir = helper_dir()?;
+    let current = std::env::current_exe().map_err(|error| error.to_string())?;
+    let scm = ServiceHandle::new(
+        unsafe {
+            OpenSCManagerW(
+                std::ptr::null(),
+                std::ptr::null(),
+                SC_MANAGER_CONNECT | SC_MANAGER_CREATE_SERVICE,
+            )
+        },
+        "Opening the Windows service manager",
+    )?;
+    let name = wide(SERVICE_NAME);
+    let display_name = wide(SERVICE_DISPLAY_NAME);
+    let access = SERVICE_CHANGE_CONFIG | SERVICE_START | SERVICE_STOP | SERVICE_QUERY_STATUS | SERVICE_QUERY_CONFIG;
+    let existing = unsafe { OpenServiceW(scm.raw(), name.as_ptr(), access) };
+    let existing = if existing.is_null() {
+        let code = unsafe { GetLastError() };
+        if code != ERROR_SERVICE_DOES_NOT_EXIST {
+            return Err(format!(
+                "Could not open the Windows tunnel helper service: {}",
+                std::io::Error::from_raw_os_error(code as i32)
+            ));
+        }
+        None
     } else {
-        Err("Could not clean the previous Windows tunnel. Kill Switch remains active.".into())
+        Some(ServiceHandle::new(existing, "Opening the Windows tunnel helper service")?)
+    };
+    if let Some(service) = &existing {
+        let (state, _) = query_service_state(service.raw())?;
+        if state != SERVICE_STOPPED {
+            if state != SERVICE_STOP_PENDING {
+                let mut status: SERVICE_STATUS = unsafe { std::mem::zeroed() };
+                let stopped = unsafe { ControlService(service.raw(), SERVICE_CONTROL_STOP, &mut status) };
+                if stopped == 0 {
+                    let code = unsafe { GetLastError() };
+                    if code != ERROR_SERVICE_NOT_ACTIVE && code != ERROR_SERVICE_DOES_NOT_EXIST {
+                        return Err(format!(
+                            "Could not stop the previous Windows tunnel helper service: {}",
+                            std::io::Error::from_raw_os_error(code as i32)
+                        ));
+                    }
+                }
+            }
+            wait_service_state(service.raw(), SERVICE_STOPPED, Duration::from_secs(20), "stop")?;
+        }
+    }
+    fs::create_dir_all(&dir)
+        .map_err(|error| format!("Could not prepare the Windows tunnel helper folder: {error}"))?;
+    let same_exe = current == helper
+        || matches!(
+            (current.canonicalize(), helper.canonicalize()),
+            (Ok(current), Ok(helper)) if current == helper
+        );
+    if !same_exe {
+        let mut last_error = None;
+        for attempt in 0..60 {
+            match fs::copy(&current, &helper) {
+                Ok(_) => {
+                    last_error = None;
+                    break;
+                }
+                Err(error) => {
+                    let retry = matches!(error.raw_os_error(), Some(5) | Some(32)) && attempt < 59;
+                    last_error = Some(error);
+                    if retry {
+                        thread::sleep(Duration::from_millis(150));
+                        continue;
+                    }
+                    break;
+                }
+            }
+        }
+        if let Some(error) = last_error {
+            return Err(format!("Could not install the Windows tunnel helper: {error}"));
+        }
+    }
+    let binary = format!(
+        "\"{}\" --tun-service \"{}\"",
+        helper.display(),
+        config_path.display()
+    );
+    let binary_wide = wide(&binary);
+    let service = if let Some(service) = existing {
+        let changed = unsafe {
+            ChangeServiceConfigW(
+                service.raw(),
+                SERVICE_WIN32_OWN_PROCESS,
+                SERVICE_AUTO_START,
+                SERVICE_ERROR_NORMAL,
+                binary_wide.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                display_name.as_ptr(),
+            )
+        };
+        if changed == 0 {
+            return Err(format!(
+                "Could not update the Windows tunnel helper service: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        service
+    } else {
+        let created = unsafe {
+            CreateServiceW(
+                scm.raw(),
+                name.as_ptr(),
+                display_name.as_ptr(),
+                access,
+                SERVICE_WIN32_OWN_PROCESS,
+                SERVICE_AUTO_START,
+                SERVICE_ERROR_NORMAL,
+                binary_wide.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+            )
+        };
+        if created.is_null() {
+            let code = unsafe { GetLastError() };
+            if code == ERROR_SERVICE_EXISTS {
+                let opened = unsafe { OpenServiceW(scm.raw(), name.as_ptr(), access) };
+                let service = ServiceHandle::new(opened, "Opening the Windows tunnel helper service")?;
+                let changed = unsafe {
+                    ChangeServiceConfigW(
+                        service.raw(),
+                        SERVICE_WIN32_OWN_PROCESS,
+                        SERVICE_AUTO_START,
+                        SERVICE_ERROR_NORMAL,
+                        binary_wide.as_ptr(),
+                        std::ptr::null(),
+                        std::ptr::null_mut(),
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        display_name.as_ptr(),
+                    )
+                };
+                if changed == 0 {
+                    return Err(format!(
+                        "Could not update the Windows tunnel helper service: {}",
+                        std::io::Error::last_os_error()
+                    ));
+                }
+                service
+            } else {
+                return Err(format!(
+                    "Could not create the Windows tunnel helper service: {}",
+                    std::io::Error::from_raw_os_error(code as i32)
+                ));
+            }
+        } else {
+            ServiceHandle::new(created, "Creating the Windows tunnel helper service")?
+        }
+    };
+    let description_wide = wide("Provides the Foxray system tunnel without repeated administrator prompts.");
+    let description = SERVICE_DESCRIPTIONW {
+        lpDescription: description_wide.as_ptr() as *mut u16,
+    };
+    unsafe {
+        ChangeServiceConfig2W(
+            service.raw(),
+            SERVICE_CONFIG_DESCRIPTION,
+            (&description as *const SERVICE_DESCRIPTIONW).cast(),
+        );
+    }
+    let started = unsafe { StartServiceW(service.raw(), 0, std::ptr::null()) };
+    if started == 0 {
+        let code = unsafe { GetLastError() };
+        if code != ERROR_SERVICE_ALREADY_RUNNING {
+            return Err(format!(
+                "Could not start the Windows tunnel helper service: {}",
+                std::io::Error::from_raw_os_error(code as i32)
+            ));
+        }
+    }
+    wait_service_state(service.raw(), SERVICE_RUNNING, Duration::from_secs(15), "start")?;
+    Ok(())
+}
+
+fn report_service_status(state: u32, exit_code: u32, wait_hint: u32) {
+    let handle = SERVICE_STATUS_HANDLE_VALUE.load(Ordering::SeqCst);
+    if handle.is_null() {
+        return;
+    }
+    SERVICE_STATE.store(state, Ordering::SeqCst);
+    let status = SERVICE_STATUS {
+        dwServiceType: SERVICE_WIN32_OWN_PROCESS,
+        dwCurrentState: state,
+        dwControlsAccepted: if state == SERVICE_RUNNING {
+            SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN
+        } else {
+            0
+        },
+        dwWin32ExitCode: exit_code,
+        dwServiceSpecificExitCode: 0,
+        dwCheckPoint: 0,
+        dwWaitHint: wait_hint,
+    };
+    unsafe { SetServiceStatus(handle, &status) };
+}
+
+fn shutdown_active_connections() {
+    if let Ok(mut active) = ACTIVE_CONNECTIONS.lock() {
+        for (_, stream) in active.iter() {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        }
+        active.clear();
+    }
+}
+
+unsafe extern "system" fn service_control_handler(
+    control: u32,
+    _event_type: u32,
+    _event_data: *mut c_void,
+    _context: *mut c_void,
+) -> u32 {
+    match control {
+        SERVICE_CONTROL_STOP | SERVICE_CONTROL_SHUTDOWN => {
+            SERVICE_SHUTDOWN.store(true, Ordering::SeqCst);
+            report_service_status(SERVICE_STOP_PENDING, 0, 5000);
+            shutdown_active_connections();
+            0
+        }
+        SERVICE_CONTROL_INTERROGATE => {
+            report_service_status(SERVICE_STATE.load(Ordering::SeqCst), 0, 0);
+            0
+        }
+        _ => 0,
+    }
+}
+
+unsafe extern "system" fn service_main(
+    _argc: u32,
+    _argv: *mut windows_sys::core::PWSTR,
+) {
+    let name = wide(SERVICE_NAME);
+    let handle = unsafe {
+        RegisterServiceCtrlHandlerExW(name.as_ptr(), Some(service_control_handler), std::ptr::null())
+    };
+    if handle.is_null() {
+        return;
+    }
+    SERVICE_STATUS_HANDLE_VALUE.store(handle, Ordering::SeqCst);
+    report_service_status(SERVICE_START_PENDING, 0, 5000);
+    match serve_service() {
+        Ok(()) => report_service_status(SERVICE_STOPPED, 0, 0),
+        Err(error) => {
+            crate::logfile::note_error("windows tunnel service", &error);
+            report_service_status(SERVICE_STOPPED, 1, 0);
+        }
+    }
+}
+
+pub fn run_service(config_path: PathBuf) -> Result<(), String> {
+    if config_path.as_os_str().is_empty() {
+        return Err("Windows tunnel service configuration path was missing.".into());
+    }
+    SERVICE_CONFIG_PATH
+        .set(config_path)
+        .map_err(|_| "Windows tunnel service was already configured.".to_owned())?;
+    let mut name = wide(SERVICE_NAME);
+    let table = [
+        SERVICE_TABLE_ENTRYW {
+            lpServiceName: name.as_mut_ptr(),
+            lpServiceProc: Some(service_main),
+        },
+        SERVICE_TABLE_ENTRYW {
+            lpServiceName: std::ptr::null_mut(),
+            lpServiceProc: None,
+        },
+    ];
+    let started = unsafe { StartServiceCtrlDispatcherW(table.as_ptr()) };
+    if started == 0 {
+        return Err(format!(
+            "Could not start the Windows service dispatcher: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    Ok(())
+}
+
+fn serve_service() -> Result<(), String> {
+    let config_path = SERVICE_CONFIG_PATH
+        .get()
+        .cloned()
+        .ok_or("Windows tunnel service configuration was missing.")?;
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, HELPER_PORT))
+        .map_err(|error| format!("Could not start the Foxray tunnel helper service: {error}"))?;
+    listener
+        .set_nonblocking(true)
+        .map_err(|error| error.to_string())?;
+    report_service_status(SERVICE_RUNNING, 0, 0);
+    let mut workers: Vec<thread::JoinHandle<()>> = Vec::new();
+    while !SERVICE_SHUTDOWN.load(Ordering::SeqCst) {
+        let mut index = workers.len();
+        while index > 0 {
+            index -= 1;
+            if workers[index].is_finished() {
+                let worker = workers.swap_remove(index);
+                let _ = worker.join();
+            }
+        }
+        match listener.accept() {
+            Ok((stream, _)) => {
+                let mut active = match ACTIVE_CONNECTIONS.lock() {
+                    Ok(active) => active,
+                    Err(_) => continue,
+                };
+                if active.len() >= 16 {
+                    continue;
+                }
+                let Ok(control) = stream.try_clone() else {
+                    continue;
+                };
+                let id = NEXT_CONNECTION_ID.fetch_add(1, Ordering::Relaxed);
+                active.push((id, control));
+                drop(active);
+                let config_path = config_path.clone();
+                let worker = thread::spawn(move || {
+                    handle_service_connection(stream, &config_path);
+                    if let Ok(mut active) = ACTIVE_CONNECTIONS.lock() {
+                        active.retain(|(entry, _)| *entry != id);
+                    }
+                });
+                workers.push(worker);
+            }
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                thread::sleep(Duration::from_millis(50));
+            }
+            Err(error) => {
+                crate::logfile::note_error("windows tunnel service accept failed", &error.to_string());
+                thread::sleep(Duration::from_millis(100));
+            }
+        }
+    }
+    shutdown_active_connections();
+    for worker in workers {
+        let _ = worker.join();
+    }
+    if let Ok(mut active) = ACTIVE_CONNECTIONS.lock() {
+        active.clear();
+    }
+    Ok(())
+}
+
+fn process_image_path(pid: u32) -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if process.is_null() {
+        return None;
+    }
+    let mut buffer = vec![0u16; 32768];
+    let mut length = buffer.len() as u32;
+    let ok = unsafe { QueryFullProcessImageNameW(process, 0, buffer.as_mut_ptr(), &mut length) };
+    unsafe { CloseHandle(process) };
+    if ok == 0 || length == 0 {
+        return None;
+    }
+    Some(PathBuf::from(std::ffi::OsString::from_wide(&buffer[..length as usize])))
+}
+
+fn handle_service_connection(mut stream: TcpStream, config_path: &Path) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+    let expected = match read_helper_config(config_path) {
+        Ok(config) => config,
+        Err(error) => {
+            crate::logfile::note_error("windows tunnel service config", &error);
+            let _ = writeln!(stream, "ERROR Windows tunnel helper configuration is unavailable.");
+            let _ = stream.flush();
+            return;
+        }
+    };
+    let mut reader = match stream.try_clone() {
+        Ok(stream) => BufReader::new(stream),
+        Err(_) => return,
+    };
+    let mut supplied = String::new();
+    if read_limited_line(&mut reader, &mut supplied).is_err() {
+        return;
+    }
+    if !token_matches(&expected, &supplied) {
+        crate::logfile::note("windows tunnel service: rejected an unauthorised connection");
+        return;
+    }
+    let mut payload = String::new();
+    if read_limited_line(&mut reader, &mut payload).is_err() {
+        let _ = writeln!(stream, "ERROR Tunnel request was not received.");
+        let _ = stream.flush();
+        return;
+    }
+    let value: serde_json::Value = match serde_json::from_str(&payload) {
+        Ok(value) => value,
+        Err(_) => {
+            let _ = writeln!(stream, "ERROR Tunnel request was invalid.");
+            let _ = stream.flush();
+            return;
+        }
+    };
+    if value["cleanup"].as_bool() == Some(true) {
+        let result = cleanup_helper();
+        match result {
+            Ok(()) => {
+                let _ = writeln!(stream, "STOPPED");
+                let _ = stream.flush();
+            }
+            Err(error) => {
+                let _ = writeln!(stream, "ERROR {}", error.replace(['\r', '\n'], " "));
+                let _ = stream.flush();
+            }
+        }
+        return;
+    }
+    let request = match parse_tunnel_request(&value) {
+        Ok(request) => request,
+        Err(error) => {
+            let _ = writeln!(stream, "ERROR {}", error.replace(['\r', '\n'], " "));
+            let _ = stream.flush();
+            return;
+        }
+    };
+    let Some(peer_exe) = peer_process_id(&stream).and_then(process_image_path) else {
+        let _ = writeln!(
+            stream,
+            "ERROR Could not verify the Foxray process for the tunnel."
+        );
+        let _ = stream.flush();
+        return;
+    };
+    drop(reader);
+    crate::logfile::note(&format!(
+        "windows helper service: starting for proxy {} and VPN server {} (client {})",
+        request.local,
+        request.upstream,
+        peer_exe.display()
+    ));
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        run_helper(
+            &mut stream,
+            request.local,
+            request.bypass,
+            request.kill_switch,
+            request.firewall_bypass,
+            request.vpn_endpoints,
+            Some(peer_exe.as_path()),
+        )
+    }))
+    .unwrap_or_else(|_| {
+        Err("Windows tunnel helper stopped unexpectedly while configuring the adapter.".into())
+    });
+    if let Err(error) = result {
+        crate::logfile::note_error("windows helper failed", &error);
+        let _ = writeln!(stream, "ERROR {}", error.replace(['\r', '\n'], " "));
+        let _ = stream.flush();
+    }
+}
+
+pub fn cleanup_stale_session() -> Result<(), String> {
+    let directory = tunnel_directory()?;
+    let marker = directory.join("tunnel-session-v1.json");
+    let journal = directory.join("tunnel-routes-v1.json");
+    if !marker.exists() && !journal.exists() {
+        return Ok(());
+    }
+    crate::logfile::note("windows tunnel: requesting cleanup of a previous session");
+    let config = read_helper_config(&helper_config_path()?)?;
+    let endpoint = SocketAddr::from((Ipv4Addr::LOCALHOST, HELPER_PORT));
+    let mut control = TcpStream::connect_timeout(&endpoint, Duration::from_secs(3)).map_err(|_| {
+        "A previous Windows tunnel session needs cleanup, but the Foxray tunnel helper service is not running. Install the system tunnel helper to restore network settings."
+            .to_owned()
+    })?;
+    control
+        .set_write_timeout(Some(Duration::from_secs(5)))
+        .map_err(|error| error.to_string())?;
+    control
+        .set_read_timeout(Some(Duration::from_secs(20)))
+        .map_err(|error| error.to_string())?;
+    writeln!(control, "{}", config.token).map_err(|error| error.to_string())?;
+    writeln!(control, "{{\"cleanup\":true}}").map_err(|error| error.to_string())?;
+    control.flush().map_err(|error| error.to_string())?;
+    let mut reader = BufReader::new(control);
+    let mut response = String::new();
+    read_limited_line(&mut reader, &mut response)
+        .map_err(|_| "Windows tunnel helper did not confirm cleanup.".to_owned())?;
+    let response = response.trim();
+    if response == "STOPPED" {
+        Ok(())
+    } else if let Some(error) = response.strip_prefix("ERROR ") {
+        Err(error.to_owned())
+    } else {
+        Err("Windows tunnel cleanup failed.".into())
     }
 }
 
@@ -399,19 +1127,6 @@ pub fn cleanup_helper() -> Result<(), String> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(format!("Could not remove the protected tunnel session record: {error}")),
     }
-}
-
-pub fn cleanup_stale_session() -> Result<(), String> {
-    let directory = tunnel_directory()?;
-    let marker = directory.join("tunnel-session-v1.json");
-    let journal = directory.join("tunnel-routes-v1.json");
-    if !marker.exists() && !journal.exists() {
-        return Ok(());
-    }
-    if CleanupLock::helper_active()? {
-        return Ok(());
-    }
-    cleanup_after_helper_exit()
 }
 
 pub fn helper(args: Vec<String>) -> Result<(), String> {
@@ -452,8 +1167,36 @@ pub fn helper(args: Vec<String>) -> Result<(), String> {
     let mut payload = String::new();
     read_limited_line(&mut reader, &mut payload)
         .map_err(|_| "Tunnel request was not received.".to_owned())?;
-    let request: serde_json::Value =
+    let value: serde_json::Value =
         serde_json::from_str(&payload).map_err(|_| "Tunnel request was invalid.".to_owned())?;
+    let request = parse_tunnel_request(&value)?;
+    crate::logfile::note(&format!(
+        "windows helper: starting for proxy {} and VPN server {}",
+        request.local, request.upstream
+    ));
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        run_helper(
+            &mut control,
+            request.local,
+            request.bypass,
+            request.kill_switch,
+            request.firewall_bypass,
+            request.vpn_endpoints,
+            None,
+        )
+    }))
+    .unwrap_or_else(|_| {
+        Err("Windows tunnel helper stopped unexpectedly while configuring the adapter.".into())
+    });
+    if let Err(error) = &result {
+        crate::logfile::note(&format!("windows helper failed: {error}"));
+        let _ = writeln!(control, "ERROR {}", error.replace(['\r', '\n'], " "));
+        let _ = control.flush();
+    }
+    result
+}
+
+fn parse_tunnel_request(request: &serde_json::Value) -> Result<TunnelRequest, String> {
     let local: SocketAddr = request["local"]
         .as_str()
         .ok_or("Tunnel proxy address was missing.")?
@@ -465,14 +1208,18 @@ pub fn helper(args: Vec<String>) -> Result<(), String> {
         .parse()
         .map_err(|_| "VPN server address was invalid.")?;
     let mut bypass = Vec::new();
-    if let Some(items) = request["bypass"].as_array() {
-        for item in items {
-            let value = item.as_str().ok_or("Tunnel bypass rule was invalid.")?;
-            bypass.push(
-                crate::routing::parse_bypass(value)
-                    .map_err(|_| "Tunnel bypass rule was invalid.")?,
-            );
+    match request.get("bypass") {
+        None | Some(serde_json::Value::Null) => {}
+        Some(serde_json::Value::Array(items)) => {
+            for item in items {
+                let value = item.as_str().ok_or("Tunnel bypass rule was invalid.")?;
+                bypass.push(
+                    crate::routing::parse_bypass(value)
+                        .map_err(|_| "Tunnel bypass rule was invalid.")?,
+                );
+            }
         }
+        Some(_) => return Err("Tunnel bypass rules were invalid.".into()),
     }
     if !local.ip().is_loopback()
         || local.port() == 0
@@ -483,10 +1230,7 @@ pub fn helper(args: Vec<String>) -> Result<(), String> {
     {
         return Err("Tunnel endpoints were not valid.".into());
     }
-    if !bypass
-        .iter()
-        .any(|network| network.contains(&upstream.ip()))
-    {
+    if !bypass.iter().any(|network| network.contains(&upstream.ip())) {
         bypass.push(
             upstream
                 .ip()
@@ -518,29 +1262,37 @@ pub fn helper(args: Vec<String>) -> Result<(), String> {
         .ok_or("VPN endpoint bypasses were missing.")?
         .iter()
         .map(|value| {
-            value.as_str().ok_or("Invalid VPN endpoint bypass")
-                .and_then(|value| value.parse::<SocketAddr>().map_err(|_| "Invalid VPN endpoint bypass"))
+            value
+                .as_str()
+                .ok_or("Invalid VPN endpoint bypass")
+                .and_then(|value| {
+                    value
+                        .parse::<SocketAddr>()
+                        .map_err(|_| "Invalid VPN endpoint bypass")
+                })
         })
         .collect::<Result<Vec<_>, _>>()?;
-    if vpn_endpoints.iter().any(|endpoint| endpoint.port() == 0 || !endpoint.ip().is_ipv4()
-        || !bypass.iter().any(|route| route.contains(&endpoint.ip())))
+    if vpn_endpoints
+        .iter()
+        .any(|endpoint| {
+            endpoint.port() == 0
+                || !endpoint.ip().is_ipv4()
+                || !bypass.iter().any(|route| route.contains(&endpoint.ip()))
+        })
     {
         return Err("VPN endpoint bypasses did not match the tunnel routes.".into());
     }
     if firewall_bypass.iter().any(|entry| !bypass.contains(entry)) {
         return Err("Kill Switch bypass does not match the requested routes.".into());
     }
-    crate::logfile::note(&format!("windows helper: starting for proxy {local} and VPN server {upstream}"));
-    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        run_helper(&mut control, local, bypass, kill_switch, firewall_bypass, vpn_endpoints)
-    }))
-    .unwrap_or_else(|_| Err("Windows tunnel helper stopped unexpectedly while configuring the adapter.".into()));
-    if let Err(error) = &result {
-        crate::logfile::note(&format!("windows helper failed: {error}"));
-        let _ = writeln!(control, "ERROR {}", error.replace(['\r', '\n'], " "));
-        let _ = control.flush();
-    }
-    result
+    Ok(TunnelRequest {
+        local,
+        upstream,
+        bypass,
+        kill_switch,
+        firewall_bypass,
+        vpn_endpoints,
+    })
 }
 
 fn run_helper(
@@ -550,6 +1302,7 @@ fn run_helper(
     kill_switch: bool,
     firewall_bypass: Vec<cidr::IpCidr>,
     vpn_endpoints: Vec<SocketAddr>,
+    client_exe: Option<&Path>,
 ) -> Result<(), String> {
     let _exclusive = TunnelLock::acquire()?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -582,9 +1335,14 @@ fn run_helper(
             .map_err(|error| format!("Could not read the Wintun adapter name: {error}"))?;
         write_tunnel_marker(&dll_path)?;
         let firewall = Some(if kill_switch {
-            crate::firewall::KillSwitch::install(&tun_name, &firewall_bypass, &vpn_endpoints)?
+            crate::firewall::KillSwitch::install_for(
+                &tun_name,
+                &firewall_bypass,
+                &vpn_endpoints,
+                client_exe,
+            )?
         } else {
-            crate::firewall::KillSwitch::install_dns_protection(&tun_name)?
+            crate::firewall::KillSwitch::install_dns_protection_for(&tun_name, client_exe)?
         });
         let proxy = ProxyParameters::try_from(format!("socks5://{local}").as_str())
             .map_err(|error| format!("Could not configure the local proxy: {error}"))?;
@@ -611,49 +1369,65 @@ fn run_helper(
         let stop = CancellationToken::new();
         let mut proxy = tokio::spawn(tun2proxy::run(device, 1500, args, stop.clone()));
         tokio::task::yield_now().await;
-        if proxy.is_finished() {
-            let result = proxy.await.map_err(|error| error.to_string())?;
-            return Err(format!("Tunnel packet processing could not start: {}", result.err().map_or_else(|| "stopped".to_owned(), |error| error.to_string())));
-        }
-        let thread_stop = stop.clone();
-        let mut reader = control.try_clone().map_err(|error| error.to_string())?;
-        let (closed_tx, closed_rx) = mpsc::sync_channel(1);
-        thread::spawn(move || {
-            let mut byte = [0_u8; 1];
-            let _ = reader.read(&mut byte);
-            thread_stop.cancel();
-            let _ = closed_tx.send(());
-        });
-        let mut closed = tokio::task::spawn_blocking(move || { let _ = closed_rx.recv(); });
-        writeln!(control, "READY {tun_name}").map_err(|error| error.to_string())?;
-        control.flush().map_err(|error| error.to_string())?;
         let mut route_check = tokio::time::interval(Duration::from_secs(2));
         let mut manual_stop = false;
-        let result = loop {
-            tokio::select! {
-                result = &mut proxy => {
-                    let result = result.map_err(|error| error.to_string()).and_then(|result| result.map_err(|error| error.to_string()));
-                    break result.and(Err("Tunnel packet processing stopped unexpectedly.".to_owned()));
-                }
-                _ = &mut closed => {
-                    manual_stop = true;
-                    stop.cancel();
-                    break proxy.await.map_err(|error| error.to_string()).and_then(|result| result.map_err(|error| error.to_string()));
-                }
-                _ = route_check.tick() => {
-                    if let Err(error) = routes.refresh_disconnected_bypasses() {
-                        stop.cancel();
-                        let _ = proxy.await;
-                        break Err(error);
-                    }
-                },
+        let result: Result<(), String> = async {
+            if proxy.is_finished() {
+                let result = (&mut proxy).await.map_err(|error| error.to_string())?;
+                return Err(format!(
+                    "Tunnel packet processing could not start: {}",
+                    result.err().map_or_else(|| "stopped".to_owned(), |error| error.to_string())
+                ));
             }
-        };
-        if result.is_err() && firewall.is_some() && !manual_stop {
-            let _ = writeln!(control, "FAILED Tunnel packet processing stopped");
-            let _ = control.flush();
-            let _ = closed.await;
-        }
+            let thread_stop = stop.clone();
+            let mut reader = match control.try_clone() {
+                Ok(reader) => reader,
+                Err(error) => {
+                    stop.cancel();
+                    let _ = (&mut proxy).await;
+                    return Err(error.to_string());
+                }
+            };
+            let (closed_tx, closed_rx) = mpsc::sync_channel(1);
+            thread::spawn(move || {
+                let mut byte = [0_u8; 1];
+                let _ = reader.read(&mut byte);
+                thread_stop.cancel();
+                let _ = closed_tx.send(());
+            });
+            let mut closed = tokio::task::spawn_blocking(move || { let _ = closed_rx.recv(); });
+            if let Err(error) = writeln!(control, "READY {tun_name}").and_then(|_| control.flush()) {
+                stop.cancel();
+                let _ = (&mut proxy).await;
+                return Err(error.to_string());
+            }
+            let result = loop {
+                tokio::select! {
+                    result = &mut proxy => {
+                        let result = result.map_err(|error| error.to_string()).and_then(|result| result.map_err(|error| error.to_string()));
+                        break result.and(Err("Tunnel packet processing stopped unexpectedly.".to_owned()));
+                    }
+                    _ = &mut closed => {
+                        manual_stop = true;
+                        stop.cancel();
+                        break proxy.await.map_err(|error| error.to_string()).and_then(|result| result.map_err(|error| error.to_string()));
+                    }
+                    _ = route_check.tick() => {
+                        if let Err(error) = routes.refresh_disconnected_bypasses() {
+                            stop.cancel();
+                            let _ = proxy.await;
+                            break Err(error);
+                        }
+                    },
+                }
+            };
+            if result.is_err() && firewall.is_some() && !manual_stop {
+                let _ = writeln!(control, "FAILED Tunnel packet processing stopped");
+                let _ = control.flush();
+                let _ = closed.await;
+            }
+            result.map(|_| ())
+        }.await;
         let route_cleanup = routes.cleanup();
         let firewall_cleanup = if route_cleanup.is_ok() {
             firewall
@@ -685,6 +1459,7 @@ struct TunnelLock(windows_sys::Win32::Foundation::HANDLE);
 struct CleanupLock(windows_sys::Win32::Foundation::HANDLE);
 
 impl CleanupLock {
+    #[cfg(test)]
     fn helper_active() -> Result<bool, String> {
         use windows_sys::Win32::{
             Foundation::{CloseHandle, GetLastError, WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT},
@@ -1041,7 +1816,12 @@ fn helper_probe(report: &mut String) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|error| error.to_string())?;
     let mut child = Command::new(&exe)
         .creation_flags(0x0800_0000)
-        .args(["--tun-helper-ipc", &port.to_string(), &token])
+        .args([
+            "--tun-helper-ipc",
+            &port.to_string(),
+            &token,
+            &std::process::id().to_string(),
+        ])
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
@@ -1088,7 +1868,7 @@ fn helper_probe(report: &mut String) -> Result<(), String> {
     let started = Instant::now();
     writeln!(
         writer,
-        "{{\"local\":\"127.0.0.1:1080\",\"upstream\":\"1.1.1.1:443\",\"bypass\":[\"1.1.1.1/32\"]}}"
+        "{{\"local\":\"127.0.0.1:1080\",\"upstream\":\"1.1.1.1:443\",\"bypass\":[\"1.1.1.1/32\"],\"kill_switch\":false,\"firewall_bypass\":[],\"vpn_endpoints\":[]}}"
     )
     .map_err(|error| error.to_string())?;
     writer.flush().map_err(|error| error.to_string())?;

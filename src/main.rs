@@ -2,11 +2,14 @@
 
 #[cfg(target_os = "macos")]
 gpui::actions!(foxhole, [QuitFoxhole, ShowFoxhole]);
+gpui::actions!(foxhole, [NavigateBack]);
 
 mod account;
 #[cfg(target_os = "linux")]
 mod app_vpn;
 mod auth;
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+mod direct_egress;
 #[cfg(any(target_os = "windows", test))]
 mod diagnostics;
 #[cfg(target_os = "linux")]
@@ -144,19 +147,33 @@ impl Drop for SystemProxy {
     }
 }
 
-const BACKGROUND: u32 = 0x101311;
-const PANEL: u32 = 0x191d1a;
-const PANEL_HIGHLIGHT: u32 = 0x202722;
-const TEXT: u32 = 0xf0f3ef;
-const MUTED: u32 = 0x929b94;
-const GREEN: u32 = 0xa8ed68;
-const BORDER: u32 = 0x2a332d;
+const FONT_SANS: &str = "Space Grotesk";
+const FONT_MONO: &str = "IBM Plex Mono";
+
+const BACKGROUND: u32 = 0x0B0D0C;
+const PANEL: u32 = 0x121513;
+const SURFACE_2: u32 = 0x171B18;
+const SURFACE_HOVER: u32 = 0x1E2420;
+const BORDER: u32 = 0x242A25;
+const BORDER_STRONG: u32 = 0x343D36;
+const TEXT: u32 = 0xF4F7F3;
+const MUTED: u32 = 0xA3ADA5;
+const SUBTLE: u32 = 0x8A938C;
+const GREEN: u32 = 0xC6FF7A;
+const ACCENT_PRESS: u32 = 0xB4F06A;
+const ON_ACCENT: u32 = 0x0B0D0C;
+const WARNING: u32 = 0xFFC857;
+const DANGER: u32 = 0xFF6B5E;
+const ACCENT_SOFT: u32 = 0x1B2417;
+const ACCENT_BORDER: u32 = 0x35432A;
+const DANGER_SOFT: u32 = 0x1F1514;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Page {
     Overview,
+    Settings,
+    Locations,
     Account,
-    Routing,
 }
 
 const ROUTING_ACTIONS: [(&str, &str, &str); 6] = [
@@ -196,6 +213,9 @@ struct FoxholeApp {
     disconnecting: bool,
     installing: bool,
     helper_installed: bool,
+    helper_prompt: bool,
+    pending_connect_bind: Option<Option<std::net::SocketAddr>>,
+    helper_error: Option<SharedString>,
     connection_error: Option<SharedString>,
     use_system_proxy: bool,
     proxy_ip: String,
@@ -208,15 +228,13 @@ struct FoxholeApp {
     routing_draft: Option<String>,
     routing_target: String,
     routing_target_focus: FocusHandle,
+    locations_query: String,
+    locations_focus: FocusHandle,
     routing_target_selected: bool,
     routing_action: usize,
     #[cfg(target_os = "linux")]
     app_launch_busy: bool,
     routing_status: Option<SharedString>,
-    ping_busy: bool,
-    ping_result: Option<SharedString>,
-    ping_generation: u64,
-    latencies: std::collections::HashMap<String, Option<Duration>>,
     whole_system: bool,
     public_ip: Option<network::PublicIp>,
     ip_revealed: bool,
@@ -256,7 +274,6 @@ impl FoxholeApp {
                         }) {
                             this.selected = None;
                         }
-                        this.reset_ping();
                         #[cfg(target_os = "linux")]
                         if let Some(tray) = &this.tray {
                             let regions = countries
@@ -419,18 +436,17 @@ impl FoxholeApp {
             .collect()
     }
 
-    fn reset_ping(&mut self) {
-        self.ping_generation += 1;
-        self.ping_busy = false;
-        self.ping_result = None;
-    }
-
     fn edit_proxy_field(
         &mut self,
         field: ProxyField,
         event: &gpui::KeyDownEvent,
         cx: &mut Context<Self>,
     ) {
+        let key = event.keystroke.key.as_str();
+        if key == "escape" {
+            self.navigate_back(cx);
+            return;
+        }
         if self.whole_system || self.connection.is_some() || self.connecting || self.disconnecting {
             return;
         }
@@ -438,7 +454,6 @@ impl FoxholeApp {
             ProxyField::Ip => &mut self.proxy_ip,
             ProxyField::Port => &mut self.proxy_port,
         };
-        let key = event.keystroke.key.as_str();
         let select_all = (event.keystroke.modifiers.control || event.keystroke.modifiers.platform)
             && key.eq_ignore_ascii_case("a");
         let changed = if select_all || key == "delete" {
@@ -478,65 +493,6 @@ impl FoxholeApp {
             Err(error) => Some(error.into()),
         };
         cx.notify();
-    }
-
-    fn ping_region(&mut self, cx: &mut Context<Self>) {
-        if self.ping_busy || self.connecting || self.disconnecting {
-            return;
-        }
-        let probes: Vec<_> = self
-            .locations
-            .iter()
-            .flat_map(|country| {
-                country
-                    .servers
-                    .iter()
-                    .filter(|server| !server.quarantined)
-                    .map(move |server| (country.code.clone(), server.hostname.clone(), server.port))
-            })
-            .collect();
-        if probes.is_empty() {
-            self.ping_result = Some("No VPN servers are available.".into());
-            cx.notify();
-            return;
-        }
-        self.ping_generation += 1;
-        self.ping_busy = true;
-        self.ping_result = None;
-        self.latencies.clear();
-        let generation = self.ping_generation;
-        cx.notify();
-        cx.spawn(async move |this, cx| {
-            let results = cx
-                .background_spawn(async move {
-                    let ranked = network::rank_endpoints(
-                        probes
-                            .iter()
-                            .map(|(_, host, port)| (host.clone(), *port, None))
-                            .collect(),
-                    );
-                    let mut results: std::collections::HashMap<String, Option<Duration>> = probes
-                        .iter()
-                        .map(|(code, _, _)| (code.clone(), None))
-                        .collect();
-                    for (index, latency) in ranked {
-                        let entry = results.get_mut(&probes[index].0).unwrap();
-                        if entry.is_none_or(|current| latency < current) {
-                            *entry = Some(latency);
-                        }
-                    }
-                    results
-                })
-                .await;
-            let _ = this.update(cx, |this, cx| {
-                if generation == this.ping_generation {
-                    this.ping_busy = false;
-                    this.latencies = results;
-                    cx.notify();
-                }
-            });
-        })
-        .detach();
     }
 
     fn refresh_ip(&mut self, cx: &mut Context<Self>) {
@@ -640,9 +596,9 @@ impl FoxholeApp {
         let enabled = !self.use_system_proxy;
         self.connection_error = None;
         if let Some(connection) = self.connection.as_mut() {
-            // System proxy only applies to Proxy mode. A tunnel already routes
-            // system traffic directly through its virtual interface.
-            if self.whole_system {
+            // Proxy mode always enables the system proxy. This optional toggle
+            // only applies while Tunnel mode is selected.
+            if !self.whole_system {
                 return;
             }
 
@@ -700,13 +656,19 @@ impl FoxholeApp {
     }
 
     fn connect_on(&mut self, bind: Option<std::net::SocketAddr>, cx: &mut Context<Self>) {
-        if self.connecting || self.disconnecting || self.installing || self.connection.is_some() {
+        if self.connecting
+            || self.disconnecting
+            || self.installing
+            || self.helper_prompt
+            || self.connection.is_some()
+        {
             return;
         }
         if self.whole_system && !self.helper_installed {
-            self.connection_error = Some(
-                "Install the system tunnel helper to use Tunnel mode, or select Proxy mode.".into(),
-            );
+            self.connection_error = None;
+            self.helper_error = None;
+            self.pending_connect_bind = Some(bind);
+            self.helper_prompt = true;
             cx.notify();
             return;
         }
@@ -714,7 +676,7 @@ impl FoxholeApp {
         let all_locations = self.locations.clone();
         if candidates.is_empty() {
             self.connection_error =
-                Some("No usable VPN locations are loaded. Refresh regions and try again.".into());
+                Some("No usable VPN locations are loaded. Check your connection and restart Foxray.".into());
             cx.notify();
             return;
         }
@@ -751,7 +713,7 @@ impl FoxholeApp {
         let automatic = self.selected.is_none();
         let whole_system = self.whole_system;
         #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
-        let use_system_proxy = self.use_system_proxy;
+        let use_system_proxy = !whole_system || self.use_system_proxy;
         self.connecting = true;
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         self.cancel_connect = Some(cancel.clone());
@@ -759,7 +721,6 @@ impl FoxholeApp {
         self.public_ip = None;
         self.ip_revealed = false;
         self.connection_error = None;
-        self.reset_ping();
         self.ip_request += 1;
         self.ip_busy = false;
         cx.notify();
@@ -790,7 +751,7 @@ impl FoxholeApp {
                         (0..candidates.len()).collect()
                     };
                     let mut last_error =
-                        "No VPN server responded. Try Ping or pick a region.".to_owned();
+                        "No VPN server responded. Try again or pick a region.".to_owned();
                     let mut active = None;
                     for index in order.into_iter().take(4) {
                         if worker_cancel.load(Ordering::Relaxed) {
@@ -835,12 +796,24 @@ impl FoxholeApp {
                     let mut ip = proxy.initial_ip.take();
                     #[cfg(target_os = "linux")]
                     let tunnel = if whole_system {
+                        // Capture the physical interface and resolver before the
+                        // helper switches routes and DNS to the virtual tunnel.
+                        let direct_egress = match direct_egress::DirectEgress::capture(proxy.upstream) {
+                            Ok(egress) => Some(std::sync::Arc::new(egress)),
+                            Err(error) => {
+                                crate::logfile::note_error("direct routing egress unavailable", &error);
+                                None
+                            }
+                        };
                         let (tunnel, system_ip) = tunnel::Tunnel::start(
                             proxy.local,
                             proxy.upstream,
                             rules.kill_switch,
                             &rules.bypass,
                         )?;
+                        if let Some(egress) = direct_egress {
+                            proxy.set_direct_egress(egress);
+                        }
                         ip = system_ip;
                         Some(tunnel)
                     } else {
@@ -848,6 +821,7 @@ impl FoxholeApp {
                     };
                     #[cfg(target_os = "windows")]
                     let tunnel = if whole_system {
+                        tunnel::cleanup_stale_session()?;
                         let alternatives = proxy::Proxy::prepare_tunnel_alternatives(
                             all_locations.iter()
                                 .filter(|candidate| candidate.code == country_code)
@@ -875,6 +849,13 @@ impl FoxholeApp {
                             proxy.stop_and_wait();
                             return Err("Connection cancelled.".into());
                         }
+                        let direct_egress = match direct_egress::DirectEgress::capture(proxy.upstream) {
+                            Ok(egress) => Some(std::sync::Arc::new(egress)),
+                            Err(error) => {
+                                crate::logfile::note_error("direct routing egress unavailable", &error);
+                                None
+                            }
+                        };
                         let (tunnel, system_ip) = tunnel::Tunnel::start(
                             proxy.local,
                             proxy.upstream,
@@ -884,6 +865,9 @@ impl FoxholeApp {
                             &vpn_endpoints,
                             &worker_cancel,
                         )?;
+                        if let Some(egress) = direct_egress {
+                            proxy.set_direct_egress(egress);
+                        }
                         proxy.set_tunnel_alternatives(alternatives);
                         proxy.set_renewal_addresses(renewal_addresses);
                         ip = Some(system_ip);
@@ -934,7 +918,7 @@ impl FoxholeApp {
                         None
                     };
                     #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
-                    let system_proxy = if use_system_proxy && !whole_system {
+                    let system_proxy = if use_system_proxy {
                         Some(SystemProxy::enable(proxy.local)?)
                     } else {
                         None
@@ -1035,6 +1019,7 @@ impl FoxholeApp {
             return;
         }
         self.page = Page::Overview;
+        self.reset_locations_search(cx);
         self.connection_error = None;
         if self
             .connection
@@ -1055,7 +1040,6 @@ impl FoxholeApp {
             return;
         }
         self.selected = Some(code);
-        self.reset_ping();
         if self.connection.is_some() {
             self.stop_connection(true, cx);
         }
@@ -1079,7 +1063,6 @@ impl FoxholeApp {
             return;
         };
         self.traffic = None;
-        self.reset_ping();
         #[cfg(target_os = "linux")]
         {
             self.direct_traffic = None;
@@ -1153,9 +1136,14 @@ impl FoxholeApp {
         cx.notify();
     }
 
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
     fn install_helper(&mut self, cx: &mut Context<Self>) {
+        if self.installing {
+            return;
+        }
         self.installing = true;
+        self.helper_prompt = false;
+        self.helper_error = None;
         self.connection_error = None;
         cx.notify();
         cx.spawn(async move |this, cx| {
@@ -1163,13 +1151,33 @@ impl FoxholeApp {
             let _ = this.update(cx, |this, cx| {
                 this.installing = false;
                 match result {
-                    Ok(()) => this.helper_installed = true,
-                    Err(error) => this.connection_error = Some(error.into()),
+                    Ok(()) => {
+                        this.helper_installed = true;
+                        this.helper_error = None;
+                        if let Some(bind) = this.pending_connect_bind.take() {
+                            this.connect_on(bind, cx);
+                        }
+                    }
+                    Err(error) => {
+                        this.pending_connect_bind = None;
+                        logfile::note_error("helper install failed", &error);
+                        this.helper_error = Some(error.clone().into());
+                        this.connection_error = Some(error.into());
+                    }
                 }
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    fn cancel_helper_prompt(&mut self, cx: &mut Context<Self>) {
+        if !self.helper_prompt {
+            return;
+        }
+        self.helper_prompt = false;
+        self.pending_connect_bind = None;
+        cx.notify();
     }
 
     fn has_tray(&self) -> bool {
@@ -1338,307 +1346,2441 @@ impl FoxholeApp {
 }
 
 impl Render for FoxholeApp {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let active_page = self.page;
         let page = match active_page {
-            Page::Overview => self
-                .overview_page(_window.viewport_size().width >= px(940.), cx)
-                .into_any_element(),
+            Page::Overview => self.home_page(cx).into_any_element(),
+            Page::Settings => self.settings_page(cx).into_any_element(),
+            Page::Locations => self.locations_page(cx).into_any_element(),
             Page::Account => self.account_page(cx).into_any_element(),
-            Page::Routing => self.routing_page(cx).into_any_element(),
         };
 
+        // With client-side decorations there is no window-manager frame, so
+        // the window edges have to start resizes themselves. Only add the
+        // hit zones when the window really owns its decorations; otherwise
+        // the desktop frame handles resizing.
+        let owns_decorations = cfg!(target_os = "linux")
+            && matches!(
+                window.window_decorations(),
+                gpui::Decorations::Client { .. }
+            );
+
         div()
+            .relative()
             .flex()
+            .flex_col()
             .size_full()
             .bg(rgb(BACKGROUND))
             .text_color(rgb(TEXT))
-            .font_family("Inter")
+            .font_family(FONT_SANS)
+            .on_action(cx.listener(|this, _: &NavigateBack, _, cx| this.navigate_back(cx)))
+            .child(self.titlebar(active_page, window, cx))
             .child(
                 div()
-                    .w(px(228.))
-                    .flex_shrink_0()
-                    .h_full()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .overflow_hidden()
+                    .child(page),
+            )
+            .when(owns_decorations, |root| {
+                root.child(resize_edge_zone(
+                    gpui::ResizeEdge::Top,
+                    gpui::CursorStyle::ResizeUpDown,
+                ))
+                .child(resize_edge_zone(
+                    gpui::ResizeEdge::Bottom,
+                    gpui::CursorStyle::ResizeUpDown,
+                ))
+                .child(resize_edge_zone(
+                    gpui::ResizeEdge::Left,
+                    gpui::CursorStyle::ResizeLeftRight,
+                ))
+                .child(resize_edge_zone(
+                    gpui::ResizeEdge::Right,
+                    gpui::CursorStyle::ResizeLeftRight,
+                ))
+                .child(resize_edge_zone(
+                    gpui::ResizeEdge::TopLeft,
+                    gpui::CursorStyle::ResizeUpLeftDownRight,
+                ))
+                .child(resize_edge_zone(
+                    gpui::ResizeEdge::TopRight,
+                    gpui::CursorStyle::ResizeUpRightDownLeft,
+                ))
+                .child(resize_edge_zone(
+                    gpui::ResizeEdge::BottomLeft,
+                    gpui::CursorStyle::ResizeUpRightDownLeft,
+                ))
+                .child(resize_edge_zone(
+                    gpui::ResizeEdge::BottomRight,
+                    gpui::CursorStyle::ResizeUpLeftDownRight,
+                ))
+            })
+            .when(self.helper_prompt, |root| {
+                root.child(self.helper_dialog(cx))
+            })
+    }
+}
+
+impl FoxholeApp {
+    fn helper_dialog(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .absolute()
+            .top(px(0.))
+            .left(px(0.))
+            .right(px(0.))
+            .bottom(px(0.))
+            .child(
+                div()
+                    .id("helper-dialog-backdrop")
+                    .absolute()
+                    .top(px(0.))
+                    .left(px(0.))
+                    .right(px(0.))
+                    .bottom(px(0.))
+                    .occlude()
+                    .bg(gpui::rgba(0x050706D9)),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .top(px(0.))
+                    .left(px(0.))
+                    .right(px(0.))
+                    .bottom(px(0.))
                     .flex()
-                    .flex_col()
-                    .border_r_1()
-                    .border_color(rgb(BORDER))
-                    .px(px(18.))
-                    .py(px(24.))
+                    .items_center()
+                    .justify_center()
+                    .px(px(24.))
                     .child(
                         div()
+                            .w_full()
+                            .max_w(px(360.))
+                            .rounded(px(14.))
+                            .border_1()
+                            .border_color(rgb(BORDER_STRONG))
+                            .bg(rgb(PANEL))
+                            .p(px(18.))
                             .flex()
-                            .items_center()
-                            .gap_3()
-                            .mb(px(38.))
+                            .flex_col()
+                            .gap(px(10.))
                             .child(
                                 div()
-                                    .size(px(36.))
-                                    .rounded(px(12.))
-                                    .bg(rgb(GREEN))
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .child(icons::icon_colored("shield", 17., GREEN))
+                                    .child(
+                                        div()
+                                            .text_size(px(15.))
+                                            .font_weight(gpui::FontWeight::BOLD)
+                                            .text_color(rgb(TEXT))
+                                            .child("Set up Tunnel mode"),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .whitespace_normal()
+                                    .text_size(px(12.))
+                                    .line_height(px(18.))
+                                    .text_color(rgb(MUTED))
+                                    .child(
+                                        "Tunnel mode needs a one-time system helper. You'll be asked for administrator permission once; later Tunnel connections won't ask again.",
+                                    ),
+                            )
+                            .child(div().h(px(4.)).flex_shrink_0())
+                            .child(
+                                div()
+                                    .flex()
+                                    .justify_end()
+                                    .gap(px(8.))
+                                    .child(
+                                        button("helper-cancel", "Not now", false)
+                                            .h(px(32.))
+                                            .px(px(12.))
+                                            .py(px(0.))
+                                            .text_size(px(11.))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.cancel_helper_prompt(cx)
+                                            })),
+                                    )
+                                    .child(
+                                        button("helper-install-connect", "Install and connect", true)
+                                            .h(px(32.))
+                                            .px(px(12.))
+                                            .py(px(0.))
+                                            .text_size(px(11.))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.install_helper(cx)
+                                            })),
+                                    ),
+                            ),
+                    ),
+            )
+    }
+
+    fn titlebar(
+        &self,
+        active_page: Page,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let signed_in = self.account.is_some();
+        // Draw our own window controls only when the window really has
+        // client-side decorations. With GNOME/KDE server-side frames, the
+        // desktop already provides the close button, so adding another one
+        // here duplicates it.
+        let owns_decorations = !cfg!(target_os = "linux")
+            || matches!(
+                window.window_decorations(),
+                gpui::Decorations::Client { .. }
+            );
+        div()
+            .w_full()
+            .h(px(44.))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .pl(px(14.))
+            .pr(px(10.))
+            .child(
+                div()
+                    .id("nav-overview")
+                    .role(gpui::Role::Button)
+                    .aria_label("Overview")
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .cursor_pointer()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if this.page == Page::Locations {
+                            this.reset_locations_search(cx);
+                        }
+                        this.page = Page::Overview;
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .size(px(22.))
+                            .rounded(px(6.))
+                            .bg(rgb(GREEN))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .text_size(px(14.))
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .text_color(rgb(ON_ACCENT))
+                            .child("f"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgb(TEXT))
+                            .child("foxray"),
+                    )
+                    .child(
+                        div()
+                            .font_family(FONT_MONO)
+                            .text_size(px(9.))
+                            .letter_spacing(px(0.6))
+                            .text_color(rgb(SUBTLE))
+                            .child(format!("v{}", env!("CARGO_PKG_VERSION"))),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .h_full()
+                    .on_mouse_down(gpui::MouseButton::Left, |_, window, _| {
+                        window.start_window_move()
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(2.))
+                    .child(
+                        header_icon_button(
+                            "nav-account",
+                            "Mozilla account",
+                            "account",
+                            active_page == Page::Account,
+                            signed_in,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if this.page == Page::Locations {
+                                this.reset_locations_search(cx);
+                            }
+                            this.page = if this.page == Page::Account {
+                                Page::Overview
+                            } else {
+                                Page::Account
+                            };
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        header_icon_button(
+                            "nav-routing",
+                            "Routing",
+                            "settings",
+                            active_page == Page::Settings,
+                            false,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if this.page == Page::Locations {
+                                this.reset_locations_search(cx);
+                            }
+                            this.page = if this.page == Page::Settings {
+                                Page::Overview
+                            } else {
+                                Page::Settings
+                            };
+                            cx.notify();
+                        })),
+                    )
+                    .when(owns_decorations, |el| {
+                        el.child(
+                            div()
+                                .w(px(1.))
+                                .h(px(18.))
+                                .bg(rgb(BORDER))
+                                .mx(px(8.)),
+                        )
+                        .children(window.window_controls().minimize.then(|| {
+                            window_button(WindowIcon::Minimize)
+                                .on_click(|_, window, _| window.minimize_window())
+                        }))
+                        .children(window.window_controls().maximize.then(|| {
+                            window_button(if window.is_maximized() {
+                                WindowIcon::Restore
+                            } else {
+                                WindowIcon::Maximize
+                            })
+                            .on_click(|_, window, _| window.zoom_window())
+                        }))
+                        .child(
+                            window_button(WindowIcon::Close).on_click(
+                                cx.listener(|this, _, window, cx| {
+                                    this.close_window(window, cx)
+                                }),
+                            ),
+                        )
+                    }),
+            )
+    }
+
+    fn back_button(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        target: Page,
+        cx: &Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        div()
+            .id(id)
+            .role(gpui::Role::Button)
+            .aria_label(label)
+            .cursor_pointer()
+            .size(px(32.))
+            .flex_shrink_0()
+            .rounded(px(8.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .hover(|style| style.bg(rgb(SURFACE_2)))
+            .child(icons::icon_colored("arrow-left", 17., MUTED))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if this.page == Page::Locations {
+                    this.reset_locations_search(cx);
+                }
+                this.page = target;
+                cx.notify();
+            }))
+    }
+
+    fn reset_locations_search(&mut self, cx: &mut Context<Self>) {
+        self.locations_query.clear();
+        self.locations_focus = cx.focus_handle();
+    }
+
+    fn navigate_back(&mut self, cx: &mut Context<Self>) {
+        if self.helper_prompt {
+            self.cancel_helper_prompt(cx);
+            return;
+        }
+        if self.page == Page::Overview {
+            return;
+        }
+        if self.page == Page::Locations {
+            self.reset_locations_search(cx);
+        }
+        self.page = Page::Overview;
+        cx.notify();
+    }
+
+    fn page_header(
+        &self,
+        title: &'static str,
+        back_id: &'static str,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        div()
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .w_full()
+            .child(self.back_button(back_id, "Back", Page::Overview, cx))
+            .child(
+                div()
+                    .text_size(px(22.))
+                    .font_weight(gpui::FontWeight::BOLD)
+                    .text_color(rgb(TEXT))
+                    .child(title),
+            )
+    }
+
+    fn home_page(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let connected = self.connection.as_ref();
+        let active_connection = connected.filter(|connection| !connection.failed);
+        let is_connected = active_connection.is_some();
+        let recovering = connected.is_some_and(|connection| connection.recovering);
+        let pending = self.disconnecting;
+        let card_error = self
+            .connection_error
+            .clone()
+            .or_else(|| self.proxy_config_error.clone())
+            .or_else(|| {
+                connected
+                    .filter(|connection| connection.recovering)
+                    .map(|_| "Reconnecting to the same country…".into())
+            });
+        let headline = if self.connecting {
+            "Connecting…"
+        } else if self.installing {
+            "Setting up tunnel…"
+        } else if recovering {
+            "Reconnecting…"
+        } else if self.disconnecting {
+            "Disconnecting…"
+        } else if is_connected {
+            "Connected"
+        } else {
+            "Not connected"
+        };
+        let pending_phase = self.connecting || self.installing || recovering || self.disconnecting;
+        let headline_color = if pending_phase {
+            WARNING
+        } else if is_connected {
+            GREEN
+        } else {
+            TEXT
+        };
+        let ring_border = if pending_phase {
+            WARNING
+        } else if is_connected {
+            GREEN
+        } else {
+            BORDER_STRONG
+        };
+        let ring_bg = if is_connected && !recovering {
+            ACCENT_SOFT
+        } else {
+            PANEL
+        };
+        let power_icon = if is_connected && !recovering {
+            "power-active"
+        } else {
+            "power"
+        };
+        let power_icon_color = if pending_phase {
+            WARNING
+        } else if is_connected {
+            GREEN
+        } else {
+            TEXT
+        };
+        let power_aria = if pending {
+            "VPN connection in progress"
+        } else if connected.is_some() || self.connecting {
+            "Disconnect VPN"
+        } else {
+            "Connect VPN"
+        };
+        let mode_label = if self.whole_system {
+            "TUNNEL MODE"
+        } else {
+            "PROXY MODE"
+        };
+
+        let selected_country = self
+            .selected
+            .as_ref()
+            .and_then(|code| self.locations.iter().find(|country| &country.code == code));
+        let location_name = active_connection
+            .map(|connection| connection.country.clone())
+            .or_else(|| selected_country.map(|country| country.name.clone()))
+            .unwrap_or_else(|| "Fastest".to_owned());
+        let location_code = active_connection
+            .map(|connection| connection.country_code.clone())
+            .or_else(|| selected_country.map(|country| country.code.clone()));
+        let has_flag = location_code.is_some();
+
+        let ip_label = if is_connected && !self.whole_system {
+            "PROXY IP"
+        } else {
+            "IP"
+        };
+        let ip_display = self
+            .public_ip
+            .as_ref()
+            .map(|ip| {
+                if self.ip_revealed {
+                    ip.address.to_string()
+                } else {
+                    match ip.address {
+                        std::net::IpAddr::V4(addr) => {
+                            let [a, b, ..] = addr.octets();
+                            format!("{a}.{b}.**.**")
+                        }
+                        std::net::IpAddr::V6(addr) => {
+                            let [a, b, ..] = addr.segments();
+                            format!("{a:x}:{b:x}:••••")
+                        }
+                    }
+                }
+            })
+            .unwrap_or_else(|| {
+                if self.ip_busy {
+                    "Checking IP…".into()
+                } else {
+                    "IP unavailable".into()
+                }
+            });
+        let ip_detail = if let Some(error) = &self.ip_error {
+            Some((error.to_string(), DANGER))
+        } else {
+            self.public_ip.as_ref().and_then(|ip| {
+                let details = [&ip.place, &ip.network]
+                    .into_iter()
+                    .filter(|text| !text.is_empty())
+                    .map(String::as_str)
+                    .collect::<Vec<_>>()
+                    .join(" · ");
+                (!details.is_empty()).then_some((details, SUBTLE))
+            })
+        };
+        let error_text = if self.installing {
+            Some(("Waiting for administrator permission…".to_owned(), MUTED))
+        } else {
+            card_error.map(|error| (error.to_string(), DANGER))
+        };
+
+        let update_banner = self.available_update.clone().map(|(version, url)| {
+            div()
+                .w_full()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .rounded(px(10.))
+                .border_1()
+                .border_color(rgb(ACCENT_BORDER))
+                .bg(rgb(ACCENT_SOFT))
+                .pl(px(12.))
+                .pr(px(8.))
+                .py(px(7.))
+                .mb(px(20.))
+                .child(icons::icon_colored("download", 15., GREEN))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .truncate()
+                        .text_size(px(12.))
+                        .font_weight(gpui::FontWeight::MEDIUM)
+                        .text_color(rgb(TEXT))
+                        .child(format!("Foxray {version} is available")),
+                )
+                .child(
+                    button("download-update", "Get update", true)
+                        .h(px(28.))
+                        .px(px(10.))
+                        .py(px(0.))
+                        .text_size(px(11.))
+                        .on_click(cx.listener(move |_, _, _, cx| cx.open_url(&url))),
+                )
+                .into_any_element()
+        });
+
+        let location_row = div()
+            .id("vpn-location")
+            .role(gpui::Role::Status)
+            .aria_label(format!("VPN location: {location_name}"))
+            .cursor_pointer()
+            .w_full()
+            .h(px(58.))
+            .flex_shrink_0()
+            .rounded(px(12.))
+            .border_1()
+            .border_color(rgb(BORDER))
+            .bg(rgb(PANEL))
+            .px(px(14.))
+            .flex()
+            .items_center()
+            .gap(px(12.))
+            .hover(|style| style.bg(rgb(SURFACE_2)).border_color(rgb(BORDER_STRONG)))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.page = Page::Locations;
+                cx.notify();
+            }))
+            .when(has_flag, |el| {
+                el.child(flags::badge(
+                    location_code.as_deref().unwrap_or_default(),
+                    24.,
+                ))
+            })
+            .when(!has_flag, |el| {
+                el.child(
+                    div()
+                        .size(px(28.))
+                        .flex_shrink_0()
+                        .rounded(px(7.))
+                        .border_1()
+                        .border_color(rgb(ACCENT_BORDER))
+                        .bg(rgb(ACCENT_SOFT))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(icons::icon_colored("bolt", 14., GREEN)),
+                )
+            })
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(1.))
+                    .child(section_label("LOCATION"))
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(px(14.))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(rgb(TEXT))
+                            .child(location_name),
+                    ),
+            )
+            .child(icons::icon_colored("chevron-right", 14., SUBTLE));
+
+        let ip_row = div()
+            .w_full()
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .py(px(12.))
+            .border_b_1()
+            .border_color(rgb(BORDER))
+            .child(
+                div()
+                    .w(px(74.))
+                    .flex_shrink_0()
+                    .font_family(FONT_MONO)
+                    .font_weight(gpui::FontWeight::MEDIUM)
+                    .text_size(px(9.))
+                    .letter_spacing(px(1.0))
+                    .text_color(rgb(SUBTLE))
+                    .child(ip_label),
+            )
+            .child(
+                div()
+                    .id("reveal-ip")
+                    .role(gpui::Role::Button)
+                    .aria_label(if self.ip_revealed {
+                        "Hide IP address"
+                    } else {
+                        "Reveal IP address"
+                    })
+                    .cursor_pointer()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .truncate()
+                    .font_family(FONT_MONO)
+                    .text_size(px(13.))
+                    .text_color(rgb(TEXT))
+                    .child(ip_display)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if this.public_ip.is_some() {
+                            this.ip_revealed = !this.ip_revealed;
+                            cx.notify();
+                        }
+                    })),
+            )
+            .child(
+                div()
+                    .id("refresh-ip")
+                    .role(gpui::Role::Button)
+                    .aria_label(if self.ip_busy {
+                        "Refreshing IP"
+                    } else {
+                        "Refresh IP"
+                    })
+                    .cursor_pointer()
+                    .size(px(28.))
+                    .flex_shrink_0()
+                    .rounded(px(6.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .hover(|style| style.bg(rgb(SURFACE_2)))
+                    .when(self.ip_busy, |el| el.opacity(0.5))
+                    .child(icons::icon_colored("refresh", 14., MUTED))
+                    .on_click(cx.listener(|this, _, _, cx| this.refresh_ip(cx))),
+            );
+
+        let (down, up) = self.speeds;
+        let total = self
+            .traffic
+            .map(|(_, down, up)| (down, up))
+            .unwrap_or_default();
+        let traffic = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(3.))
+            .pt(px(16.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(16.))
+                    .font_family(FONT_MONO)
+                    .text_size(px(11.))
+                    .text_color(rgb(MUTED))
+                    .child(format!("↓ {}/s", bytes(down)))
+                    .child(format!("↑ {}/s", bytes(up))),
+            )
+            .child(
+                div()
+                    .font_family(FONT_MONO)
+                    .text_size(px(9.))
+                    .letter_spacing(px(0.6))
+                    .text_color(rgb(SUBTLE))
+                    .child(format!(
+                        "{} down · {} up",
+                        bytes(total.0),
+                        bytes(total.1)
+                    )),
+            );
+
+        scroll_y("overview-scroll")
+            .flex()
+            .flex_1()
+            .min_w(px(0.))
+            .min_h(px(0.))
+            .h_full()
+            .overflow_x_hidden()
+            .flex()
+            .flex_col()
+            .items_center()
+            .child(
+                div()
+                    .w_full()
+                    .max_w(px(440.))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .flex_1()
+                    .justify_center()
+                    .px(px(24.))
+                    .py(px(24.))
+                    .when_some(update_banner, |el, banner| el.child(banner))
+                    .child(
+                        div()
+                            .id("vpn-power")
+                            .role(gpui::Role::Button)
+                            .aria_label(power_aria)
+                            .cursor_pointer()
+                            .size(px(152.))
+                            .flex_shrink_0()
+                            .rounded_full()
+                            .border_1()
+                            .border_color(rgb(ring_border))
+                            .bg(rgb(ring_bg))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .hover(move |style| style.border_color(rgb(GREEN)))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if this.disconnecting || this.installing {
+                                    return;
+                                }
+                                if this.connection.is_some() || this.connecting {
+                                    this.disconnect(cx);
+                                } else {
+                                    this.connect(cx);
+                                }
+                            }))
+                            .child(
+                                div()
+                                    .size(px(124.))
+                                    .rounded_full()
+                                    .bg(rgb(PANEL))
+                                    .border_1()
+                                    .border_color(rgb(BORDER))
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .text_color(rgb(BACKGROUND))
-                                    .font_weight(gpui::FontWeight::BOLD)
-                                    .child("f"),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(18.))
-                                    .font_weight(gpui::FontWeight::BOLD)
-                                    .child("foxray"),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(11.))
-                                    .text_color(rgb(MUTED))
-                                    .child(concat!("v", env!("CARGO_PKG_VERSION"))),
+                                    .child(icons::icon_colored(
+                                        power_icon,
+                                        40.,
+                                        power_icon_color,
+                                    )),
                             ),
                     )
                     .child(
                         div()
-                            .id("nav-overview")
-                            .child(nav_item("Overview", active_page == Page::Overview))
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.page = Page::Overview;
-                                cx.notify();
-                            })),
+                            .id("connection-status")
+                            .role(gpui::Role::Status)
+                            .aria_label(headline)
+                            .mt(px(18.))
+                            .text_size(px(24.))
+                            .font_weight(gpui::FontWeight::BOLD)
+                            .line_height(px(28.))
+                            .text_color(rgb(headline_color))
+                            .child(headline),
                     )
                     .child(
                         div()
-                            .id("nav-account")
-                            .child(nav_item("Mozilla account", active_page == Page::Account))
-                            .cursor_pointer()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.page = Page::Account;
-                                cx.notify();
-                            })),
+                            .mt(px(5.))
+                            .font_family(FONT_MONO)
+                            .text_size(px(9.))
+                            .letter_spacing(px(1.0))
+                            .text_color(rgb(SUBTLE))
+                            .child(mode_label),
+                    )
+                    .when_some(error_text, |el, (message, color)| {
+                        el.child(
+                            div()
+                                .mt(px(10.))
+                                .w_full()
+                                .whitespace_normal()
+                                .text_center()
+                                .text_size(px(12.))
+                                .text_color(rgb(color))
+                                .child(message),
+                        )
+                    })
+                    .child(div().h(px(28.)).flex_shrink_0())
+                    .child(location_row)
+                    .child(div().h(px(12.)).flex_shrink_0())
+                    .child(ip_row)
+                    .when_some(ip_detail, |el, (text, color)| {
+                        el.child(
+                            div()
+                                .w_full()
+                                .pt(px(8.))
+                                .truncate()
+                                .text_size(px(11.))
+                                .text_color(rgb(color))
+                                .child(text),
+                        )
+                    })
+                    .child(traffic),
+            )
+    }
+
+    fn settings_page(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let connected = self.connection.as_ref();
+        let can_select =
+            connected.is_none() && !self.connecting && !self.disconnecting && !self.installing;
+        let can_edit_proxy = can_select && !self.whole_system;
+        let kill_note = if cfg!(target_os = "linux") {
+            "Kill Switch works in Tunnel mode on Linux. Explicit bypass rules still apply."
+        } else if cfg!(target_os = "windows") {
+            "Kill Switch keeps traffic blocked if the tunnel helper stops. Disconnect to clear stale protection; explicit bypass rules still apply."
+        } else {
+            "A system Kill Switch is unavailable in this desktop build."
+        };
+        let account_text = if self.account.is_some() {
+            "Signed in"
+        } else if self.account_busy {
+            "Checking…"
+        } else {
+            "Not signed in"
+        };
+        let account_color = if self.account.is_some() {
+            GREEN
+        } else {
+            SUBTLE
+        };
+
+        let helper_ready = self.helper_installed && self.whole_system;
+        let helper_error = self.helper_error.clone();
+        let mut content = div()
+            .w_full()
+            .max_w(px(540.))
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .px(px(24.))
+            .pt(px(10.))
+            .pb(px(40.))
+            .child(section_label("ACCOUNT"))
+            .child(
+                div()
+                    .id("settings-account")
+                    .role(gpui::Role::Button)
+                    .aria_label("Mozilla account")
+                    .cursor_pointer()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(16.))
+                    .py(px(13.))
+                    .border_b_1()
+                    .border_color(rgb(BORDER))
+                    .hover(|style| style.bg(rgb(PANEL)))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.page = Page::Account;
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(rgb(TEXT))
+                            .child("Mozilla account"),
                     )
                     .child(
                         div()
-                            .id("nav-routing")
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(rgb(account_color))
+                                    .child(account_text),
+                            )
+                            .child(icons::icon_colored("chevron-right", 13., SUBTLE)),
+                    ),
+            )
+            .child(div().h(px(22.)).flex_shrink_0())
+            .child(section_label("CONNECTION"))
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(16.))
+                    .py(px(10.))
+                    .border_b_1()
+                    .border_color(rgb(BORDER))
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(rgb(TEXT))
+                            .child("Mode"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(2.))
+                            .p(px(2.))
+                            .rounded(px(8.))
+                            .border_1()
+                            .border_color(rgb(BORDER))
+                            .bg(rgb(PANEL))
+                            .when(!can_select, |el| el.opacity(0.55))
+                            .child({
+                                let selected = !self.whole_system;
+                                div()
+                                    .id("proxy-mode")
+                                    .role(gpui::Role::Button)
+                                    .aria_label("Proxy mode")
+                                    .h(px(26.))
+                                    .px(px(10.))
+                                    .rounded(px(6.))
+                                    .flex()
+                                    .items_center()
+                                    .cursor_pointer()
+                                    .bg(rgb(if selected { GREEN } else { PANEL }))
+                                    .text_color(rgb(if selected { ON_ACCENT } else { MUTED }))
+                                    .font_family(FONT_SANS)
+                                    .font_weight(if selected {
+                                        gpui::FontWeight::BOLD
+                                    } else {
+                                        gpui::FontWeight::MEDIUM
+                                    })
+                                    .text_size(px(11.))
+                                    .child("Proxy")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        if can_select {
+                                            this.whole_system = false;
+                                            cx.notify();
+                                        }
+                                    }))
+                            })
+                            .when(
+                                cfg!(any(
+                                    target_os = "linux",
+                                    target_os = "windows",
+                                    target_os = "macos"
+                                )),
+                                |el| {
+                                    el.child({
+                                        let selected = self.whole_system;
+                                        div()
+                                            .id("tun-mode")
+                                            .role(gpui::Role::Button)
+                                            .aria_label("Tunnel mode")
+                                            .h(px(26.))
+                                            .px(px(10.))
+                                            .rounded(px(6.))
+                                            .flex()
+                                            .items_center()
+                                            .cursor_pointer()
+                                            .bg(rgb(if selected { GREEN } else { PANEL }))
+                                            .text_color(rgb(if selected {
+                                                ON_ACCENT
+                                            } else {
+                                                MUTED
+                                            }))
+                                            .font_family(FONT_SANS)
+                                            .font_weight(if selected {
+                                                gpui::FontWeight::BOLD
+                                            } else {
+                                                gpui::FontWeight::MEDIUM
+                                            })
+                                            .text_size(px(11.))
+                                            .child("Tunnel")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if can_select {
+                                                    this.whole_system = true;
+                                                    cx.notify();
+                                                }
+                                            }))
+                                    })
+                                },
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .py(px(12.))
+                    .border_b_1()
+                    .border_color(rgb(BORDER))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(12.))
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(rgb(TEXT))
+                                    .child("Local proxy"),
+                            )
+                            .child(
+                                div()
+                                    .font_family(FONT_MONO)
+                                    .text_size(px(9.))
+                                    .letter_spacing(px(0.8))
+                                    .text_color(rgb(SUBTLE))
+                                    .child(if self.whole_system {
+                                        "INACTIVE IN TUNNEL"
+                                    } else {
+                                        "SOCKS5 / HTTP"
+                                    }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_end()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(4.))
+                                    .child(
+                                        div()
+                                            .font_family(FONT_MONO)
+                                            .text_size(px(9.))
+                                            .letter_spacing(px(0.8))
+                                            .text_color(rgb(SUBTLE))
+                                            .child("IP ADDRESS"),
+                                    )
+                                    .child(
+                                        proxy_text_field(
+                                            "proxy-listen-ip",
+                                            "Local proxy IP address",
+                                            &self.proxy_ip,
+                                            &self.proxy_ip_focus,
+                                            160.,
+                                        )
+                                        .w_full()
+                                        .when(!can_edit_proxy, |el| {
+                                            el.bg(rgb(PANEL))
+                                                .text_color(rgb(SUBTLE))
+                                                .border_color(rgb(BORDER))
+                                        })
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            if can_edit_proxy {
+                                                this.proxy_ip_focus.focus(window, cx)
+                                            }
+                                        }))
+                                        .on_key_down(cx.listener(|this, event, _, cx| {
+                                            this.edit_proxy_field(ProxyField::Ip, event, cx)
+                                        })),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(4.))
+                                    .child(
+                                        div()
+                                            .font_family(FONT_MONO)
+                                            .text_size(px(9.))
+                                            .letter_spacing(px(0.8))
+                                            .text_color(rgb(SUBTLE))
+                                            .child("PORT"),
+                                    )
+                                    .child(
+                                        proxy_text_field(
+                                            "proxy-listen-port",
+                                            "Local proxy port",
+                                            &self.proxy_port,
+                                            &self.proxy_port_focus,
+                                            68.,
+                                        )
+                                        .w(px(68.))
+                                        .flex_shrink_0()
+                                        .when(!can_edit_proxy, |el| {
+                                            el.bg(rgb(PANEL))
+                                                .text_color(rgb(SUBTLE))
+                                                .border_color(rgb(BORDER))
+                                        })
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            if can_edit_proxy {
+                                                this.proxy_port_focus.focus(window, cx)
+                                            }
+                                        }))
+                                        .on_key_down(cx.listener(|this, event, _, cx| {
+                                            this.edit_proxy_field(ProxyField::Port, event, cx)
+                                        })),
+                                    ),
+                            ),
+                    )
+                    .when_some(self.proxy_config_error.clone(), |el, error| {
+                        el.child(
+                            div()
+                                .whitespace_normal()
+                                .text_size(px(11.))
+                                .text_color(rgb(DANGER))
+                                .child(error),
+                        )
+                    }),
+            )
+            .when(
+                cfg!(any(
+                    target_os = "linux",
+                    target_os = "windows",
+                    target_os = "macos"
+                )) && !self.whole_system,
+                |el| {
+                    el.child(
+                        div()
+                            .id("system-proxy-auto")
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(16.))
+                            .py(px(12.))
+                            .border_b_1()
+                            .border_color(rgb(BORDER))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.))
+                                    .child(
+                                        div()
+                                            .text_size(px(13.))
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(rgb(TEXT))
+                                            .child("System proxy"),
+                                    )
+                                    .child(
+                                        div()
+                                            .whitespace_normal()
+                                            .text_size(px(11.))
+                                            .text_color(rgb(SUBTLE))
+                                            .child("Always on in Proxy mode. Routes apps via the local proxy."),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .child(icons::icon_colored("check", 15., GREEN)),
+                            ),
+                    )
+                },
+            )
+            .when(
+                cfg!(any(
+                    target_os = "linux",
+                    target_os = "windows",
+                    target_os = "macos"
+                )) && self.whole_system,
+                |el| {
+                    el.child(
+                        div()
+                            .id("system-proxy")
                             .role(gpui::Role::Button)
-                            .aria_label("Routing")
-                            .child(nav_item("Routing", active_page == Page::Routing))
+                            .aria_label("System proxy")
                             .cursor_pointer()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(16.))
+                            .py(px(12.))
+                            .border_b_1()
+                            .border_color(rgb(BORDER))
+                            .hover(|style| style.bg(rgb(PANEL)))
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.page = Page::Routing;
+                                this.toggle_system_proxy(cx);
+                            }))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.))
+                                    .child(
+                                        div()
+                                            .text_size(px(13.))
+                                            .font_weight(gpui::FontWeight::MEDIUM)
+                                            .text_color(rgb(TEXT))
+                                            .child("System proxy"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .text_color(rgb(SUBTLE))
+                                            .child("Also route this computer's apps through the local proxy."),
+                                    ),
+                            )
+                            .child(toggle_pill(self.use_system_proxy)),
+                    )
+                },
+            )
+            .when(
+                can_select && self.whole_system && !self.helper_installed,
+                |el| {
+                    #[cfg(any(target_os = "linux", target_os = "windows", target_os = "macos"))]
+                    {
+                        let label: &'static str = if cfg!(target_os = "macos") {
+                            "Set up Mac tunnel"
+                        } else {
+                            "Install system tunnel helper"
+                        };
+                        return el.child(
+                            div()
+                                .w_full()
+                                .py(px(12.))
+                                .border_b_1()
+                                .border_color(rgb(BORDER))
+                                .flex()
+                                .flex_col()
+                                .gap(px(6.))
+                                .child(
+                                    button("install-helper", label, true)
+                                        .w_full()
+                                        .h(px(36.))
+                                        .text_size(px(12.))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.install_helper(cx)
+                                        })),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(rgb(SUBTLE))
+                                        .child("One-time admin setup. After that, Tunnel connects without asking for a password."),
+                                ),
+                        );
+                    }
+                    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+                    el
+                },
+            )
+            .when(self.whole_system && helper_ready, |el| {
+                el.child(
+                    div()
+                        .w_full()
+                        .py(px(12.))
+                        .border_b_1()
+                        .border_color(rgb(BORDER))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(12.))
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.))
+                                .child(
+                                    div()
+                                        .text_size(px(13.))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(rgb(TEXT))
+                                        .child("System tunnel helper"),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(rgb(SUBTLE))
+                                        .child("Installed and ready. Tunnel connects without another password prompt."),
+                                ),
+                        )
+                        .child(icons::icon_colored("check", 15., GREEN)),
+                )
+            })
+            .when(self.whole_system && self.installing, |el| {
+                el.child(
+                    div()
+                        .w_full()
+                        .py(px(12.))
+                        .border_b_1()
+                        .border_color(rgb(BORDER))
+                        .text_size(px(11.))
+                        .text_color(rgb(MUTED))
+                        .child("Waiting for administrator permission…"),
+                )
+            })
+            .when_some(helper_error, |el, error| {
+                el.child(
+                    div()
+                        .w_full()
+                        .whitespace_normal()
+                        .pt(px(8.))
+                        .text_size(px(11.))
+                        .text_color(rgb(DANGER))
+                        .child(error),
+                )
+            });
+
+        let features: Vec<_> = [
+            (
+                routing::Feature::Ads,
+                "shield-ads",
+                "Ads blocking",
+                "Block ad domains from the HaGeZi list while connected.",
+            ),
+            (
+                routing::Feature::Malware,
+                "shield-malware",
+                "Malware blocking",
+                "Block malicious domains from the HaGeZi list while connected.",
+            ),
+            (
+                routing::Feature::KillSwitch,
+                "kill-switch",
+                "Kill Switch",
+                "Keep traffic blocked outside the VPN if the tunnel stops.",
+            ),
+        ]
+        .into_iter()
+        .filter(|(feature, ..)| {
+            cfg!(target_os = "linux") || !matches!(feature, routing::Feature::KillSwitch)
+        })
+        .collect();
+
+        content = content.when(self.routing_draft.is_none(), |el| {
+            el.child(div().h(px(22.)).flex_shrink_0())
+                .child(section_label("SHIELD & KILL SWITCH"))
+                .children(features.into_iter().map(
+                |(feature, id, title, description)| {
+                    let enabled = self.routing_rules.enabled(feature);
+                    div()
+                        .id(id)
+                        .role(gpui::Role::Button)
+                        .aria_label(format!(
+                            "{title}: {}",
+                            if enabled { "on" } else { "off" }
+                        ))
+                        .cursor_pointer()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(16.))
+                        .py(px(12.))
+                        .border_b_1()
+                        .border_color(rgb(BORDER))
+                        .hover(|style| style.bg(rgb(PANEL)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.toggle_routing(feature, cx)
+                        }))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.))
+                                .child(
+                                    div()
+                                        .text_size(px(13.))
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_color(rgb(TEXT))
+                                        .child(title),
+                                )
+                                .child(
+                                    div()
+                                        .whitespace_normal()
+                                        .text_size(px(11.))
+                                        .text_color(rgb(SUBTLE))
+                                        .child(description),
+                                ),
+                        )
+                        .child(toggle_pill(enabled))
+                },
+            ))
+                .child(
+                    div()
+                        .w_full()
+                        .whitespace_normal()
+                        .pt(px(10.))
+                        .text_size(px(11.))
+                        .text_color(rgb(SUBTLE))
+                        .child(kill_note),
+                )
+        });
+        content = content
+            .child(div().h(px(22.)).flex_shrink_0())
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(section_label("ROUTING RULES"))
+                    .when(self.routing_draft.is_none(), |el| {
+                        el.child(
+                            div()
+                                .id("edit-routing")
+                                .role(gpui::Role::Button)
+                                .aria_label("Manage rules")
+                                .cursor_pointer()
+                                .text_size(px(11.))
+                                .font_weight(gpui::FontWeight::MEDIUM)
+                                .text_color(rgb(MUTED))
+                                .px(px(8.))
+                                .py(px(4.))
+                                .rounded(px(6.))
+                                .hover(|style| style.bg(rgb(SURFACE_2)).text_color(rgb(TEXT)))
+                                .child("Manage rules")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    match routing::read() {
+                                        Ok(text) => {
+                                            this.routing_draft = Some(text);
+                                            this.routing_status = None;
+                                        }
+                                        Err(error) => {
+                                            this.routing_status = Some(error.into())
+                                        }
+                                    }
+                                    cx.notify();
+                                })),
+                        )
+                    }),
+            )
+            .when(self.routing_draft.is_none(), |el| {
+                el.child(
+                    div()
+                        .w_full()
+                        .pt(px(8.))
+                        .text_size(px(12.))
+                        .text_color(rgb(MUTED))
+                        .child(if self.routing_rules.len() == 0 {
+                            "No routing rules yet.".to_owned()
+                        } else {
+                            format!(
+                                "{} saved rules. Changes apply the next time you connect.",
+                                self.routing_rules.len()
+                            )
+                        }),
+                )
+            })
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .pt(px(10.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap(px(6.))
+                            .children(ROUTING_ACTIONS.iter().enumerate().filter(|(index, _)| {
+                                *index != 3
+                                    || cfg!(any(
+                                        target_os = "linux",
+                                        target_os = "windows",
+                                        target_os = "macos"
+                                    ))
+                            }).map(
+                                |(index, (id, label, _))| {
+                                    let selected = index == self.routing_action;
+                                    button(id, label, selected)
+                                        .h(px(26.))
+                                        .px(px(8.))
+                                        .py(px(0.))
+                                        .rounded(px(6.))
+                                        .text_size(px(10.))
+                                        .on_click(cx.listener(
+                                            move |this, _, window, cx| {
+                                                this.routing_action = index;
+                                                this.routing_target_focus.focus(window, cx);
+                                                cx.notify();
+                                            },
+                                        ))
+                                },
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(
+                                proxy_text_field(
+                                    "routing-target",
+                                    "Domain or IP range",
+                                    if self.routing_target.is_empty() {
+                                        if self.routing_action == 3 {
+                                            "192.0.2.0/24"
+                                        } else {
+                                            "example.org"
+                                        }
+                                    } else {
+                                        self.routing_target.as_str()
+                                    },
+                                    &self.routing_target_focus,
+                                    220.,
+                                )
+                                .flex_1()
+                                .min_w(px(0.))
+                                .h(px(36.))
+                                .when(self.routing_target.is_empty(), |el| {
+                                    el.text_color(rgb(SUBTLE))
+                                })
+                                .when(self.routing_target_selected, |el| {
+                                    el.bg(rgb(ACCENT_SOFT))
+                                        .border_color(rgb(ACCENT_BORDER))
+                                })
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.routing_target_selected = false;
+                                    this.routing_target_focus.focus(window, cx);
+                                    cx.notify();
+                                }))
+                                .on_key_down(cx.listener(|this, event, _, cx| {
+                                    this.edit_routing_target(event, cx)
+                                })),
+                            )
+                            .child(
+                                button("add-routing-rule", "Add rule", true)
+                                    .h(px(36.))
+                                    .px(px(12.))
+                                    .py(px(0.))
+                                    .text_size(px(11.))
+                                    .flex_shrink_0()
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.add_routing_target(cx)
+                                    })),
+                            ),
+                    ),
+            );
+
+        content = content.when_some(self.routing_draft.clone(), |el, draft| {
+            el.child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(6.))
+                    .pt(px(10.))
+                    .child(
+                        button("copy-routing", "Copy rules", false)
+                            .h(px(28.))
+                            .px(px(9.))
+                            .py(px(0.))
+                            .text_size(px(10.))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(draft) = &this.routing_draft {
+                                    cx.write_to_clipboard(
+                                        gpui::ClipboardItem::new_string(draft.clone()),
+                                    );
+                                }
+                            })),
+                    )
+                    .child(
+                        button("paste-routing", "Paste rules", false)
+                            .h(px(28.))
+                            .px(px(9.))
+                            .py(px(0.))
+                            .text_size(px(10.))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(text) =
+                                    cx.read_from_clipboard().and_then(|item| item.text())
+                                {
+                                    match routing::Rules::parse(&text) {
+                                        Ok(_) if text.len() <= 65_536 => {
+                                            this.routing_draft = Some(text);
+                                            this.routing_status = None;
+                                        }
+                                        Ok(_) => {
+                                            this.routing_status =
+                                                Some("Routing rules exceed 64 KiB.".into())
+                                        }
+                                        Err(error) => {
+                                            this.routing_status = Some(error.into())
+                                        }
+                                    }
+                                } else {
+                                    this.routing_status =
+                                        Some("Clipboard has no text.".into());
+                                }
                                 cx.notify();
                             })),
                     )
                     .child(div().flex_1())
                     .child(
-                        div()
-                            .rounded(px(12.))
-                            .border_1()
-                            .border_color(rgb(BORDER))
-                            .p(px(12.))
-                            .text_size(px(12.))
-                            .text_color(rgb(MUTED))
-                            .child(if self.connection.is_some() {
-                                "Foxray · Connected"
-                            } else {
-                                "Foxray · Offline"
-                            }),
+                        button("cancel-routing", "Cancel", false)
+                            .h(px(28.))
+                            .px(px(10.))
+                            .py(px(0.))
+                            .text_size(px(10.))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.routing_draft = None;
+                                this.routing_status = None;
+                                cx.notify();
+                            })),
                     )
-                    .when(self.account.is_some() && !self.connecting, |el| {
+                    .child(
+                        button("save-routing", "Save", true)
+                            .h(px(28.))
+                            .px(px(12.))
+                            .py(px(0.))
+                            .text_size(px(10.))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(draft) = &this.routing_draft {
+                                    match routing::save(draft) {
+                                        Ok(rules) => {
+                                            this.routing_rules = rules;
+                                            this.routing_draft = None;
+                                            this.routing_status = Some(
+                                                "Rules saved. Reconnect to apply them.".into(),
+                                            );
+                                        }
+                                        Err(error) => {
+                                            this.routing_status = Some(error.into())
+                                        }
+                                    }
+                                    cx.notify();
+                                }
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .pt(px(6.))
+                    .children(
+                        draft
+                            .lines()
+                            .enumerate()
+                            .filter(|(_, line)| !line.trim().is_empty())
+                            .map(|(index, line)| {
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(10.))
+                                    .py(px(7.))
+                                    .border_b_1()
+                                    .border_color(rgb(BORDER))
+                                    .child(
+                                        div()
+                                            .w(px(20.))
+                                            .flex_shrink_0()
+                                            .font_family(FONT_MONO)
+                                            .text_size(px(9.))
+                                            .text_color(rgb(SUBTLE))
+                                            .child(format!("{:02}", index + 1)),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(0.))
+                                            .font_family(FONT_MONO)
+                                            .text_size(px(11.))
+                                            .text_color(rgb(TEXT))
+                                            .whitespace_normal()
+                                            .child(line.to_owned()),
+                                    )
+                                    .child(
+                                        div()
+                                            .id(("remove-rule", index))
+                                            .role(gpui::Role::Button)
+                                            .aria_label(format!("Remove rule {}", index + 1))
+                                            .cursor_pointer()
+                                            .size(px(26.))
+                                            .rounded(px(6.))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .hover(|style| style.bg(rgb(DANGER_SOFT)))
+                                            .child(icons::icon_colored("trash", 14., DANGER))
+                                            .on_click(cx.listener(
+                                                move |this, _, _, cx| {
+                                                    if let Some(draft) = &mut this.routing_draft {
+                                                        *draft = draft
+                                                            .lines()
+                                                            .enumerate()
+                                                            .filter(|(line, _)| *line != index)
+                                                            .map(|(_, line)| line)
+                                                            .collect::<Vec<_>>()
+                                                            .join("\n");
+                                                        cx.notify();
+                                                    }
+                                                },
+                                            )),
+                                    )
+                            }),
+                    ),
+            )
+        });
+
+        content = content
+            .when_some(self.routing_status.clone(), |el, status| {
+                el.child(
+                    div()
+                        .w_full()
+                        .whitespace_normal()
+                        .pt(px(10.))
+                        .text_size(px(11.))
+                        .text_color(rgb(MUTED))
+                        .child(status),
+                )
+            })
+            .child(div().h(px(22.)).flex_shrink_0())
+            .child(section_label("UPDATES"))
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.))
+                    .py(px(12.))
+                    .border_b_1()
+                    .border_color(rgb(BORDER))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(rgb(TEXT))
+                                    .child(format!("Foxray {}", env!("CARGO_PKG_VERSION"))),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(rgb(SUBTLE))
+                                    .child(
+                                        if self.available_update.is_some() {
+                                            "A new version is available from GitHub."
+                                        } else {
+                                            "Updates are checked from GitHub releases."
+                                        },
+                                    ),
+                            ),
+                    )
+                    .when_some(self.available_update.clone(), |el, (_, url)| {
                         el.child(
-                            button("sign-out-sidebar", "Sign out of Foxray", false)
-                                .w_full()
-                                .mt(px(12.))
-                                .on_click(cx.listener(|this, _, _, cx| this.sign_out(cx))),
+                            button("download-update", "Get update", true)
+                                .h(px(32.))
+                                .px(px(12.))
+                                .py(px(0.))
+                                .text_size(px(11.))
+                                .flex_shrink_0()
+                                .on_click(cx.listener(move |_, _, _, cx| {
+                                    cx.open_url(&url)
+                                })),
                         )
                     }),
+            );
+
+        #[cfg(target_os = "linux")]
+        let apps_section = (connected.is_some() && !self.whole_system).then(|| {
+            let status = if self.app_launch_busy {
+                "Opening isolated app…".to_owned()
+            } else {
+                self.connection
+                    .as_ref()
+                    .filter(|connection| !connection.apps.is_empty())
+                    .map(|connection| {
+                        format!(
+                            "Launched in VPN: {}",
+                            connection
+                                .apps
+                                .iter()
+                                .map(|app| app.name.as_str())
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        )
+                    })
+                    .unwrap_or_else(|| "Run any app with only this connection.".to_owned())
+            };
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .child(div().h(px(22.)).flex_shrink_0())
+                .child(section_label("APPS VIA VPN"))
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(12.))
+                        .py(px(12.))
+                        .border_b_1()
+                        .border_color(rgb(BORDER))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .truncate()
+                                .text_size(px(11.))
+                                .text_color(rgb(SUBTLE))
+                                .child(status),
+                        )
+                        .child(
+                            button("app-vpn", "Launch app through VPN", false)
+                                .h(px(32.))
+                                .px(px(10.))
+                                .py(px(0.))
+                                .text_size(px(11.))
+                                .flex_shrink_0()
+                                .on_click(cx.listener(|this, _, _, cx| this.launch_app(cx))),
+                        ),
+                )
+                .into_any_element()
+        });
+        #[cfg(not(target_os = "linux"))]
+        let apps_section: Option<gpui::AnyElement> = None;
+
+        content = content.when_some(apps_section, |el, section| el.child(section));
+
+        div()
+            .w_full()
+            .h_full()
+            .flex()
+            .flex_1()
+            .min_w(px(0.))
+            .min_h(px(0.))
+            .flex_col()
+            .items_center()
+            .child(
+                div()
+                    .w_full()
+                    .max_w(px(540.))
+                    .flex()
+                    .flex_col()
+                    .flex_shrink_0()
+                    .px(px(24.))
+                    .pt(px(8.))
+                    .pb(px(14.))
+                    .child(self.page_header("Settings", "settings-back", cx)),
+            )
+            .child(
+                scroll_y("routing-scroll")
+                    .w_full()
+                    .flex()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .min_h(px(0.))
+                    .overflow_x_hidden()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .child(content),
+            )
+    }
+
+    fn edit_locations_query(&mut self, event: &gpui::KeyDownEvent, cx: &mut Context<Self>) {
+        let key = event.keystroke.key.as_str();
+        if key == "escape" {
+            self.navigate_back(cx);
+            return;
+        }
+        let select_all = (event.keystroke.modifiers.control
+            || event.keystroke.modifiers.platform)
+            && key.eq_ignore_ascii_case("a");
+        let mut changed = false;
+        if select_all || key == "delete" {
+            if !self.locations_query.is_empty() {
+                self.locations_query.clear();
+                changed = true;
+            }
+        } else if key == "backspace" {
+            changed = self.locations_query.pop().is_some();
+        } else if let Some(text) = event.keystroke.key_char.as_deref() {
+            if !text.chars().any(char::is_control)
+                && self.locations_query.len() + text.len() <= 64
+            {
+                self.locations_query.push_str(text);
+                changed = true;
+            }
+        }
+        if changed {
+            cx.notify();
+        }
+    }
+
+    fn locations_page(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let loading = self.locations_busy;
+        let error = self.locations_error.clone();
+        let connected = self.connection.as_ref();
+        let can_select =
+            connected.is_none() && !self.connecting && !self.disconnecting && !self.installing;
+        let can_change = !self.connecting && !self.disconnecting && !self.installing;
+        let query = self.locations_query.trim().to_lowercase();
+        let countries: Vec<_> = self
+            .locations
+            .iter()
+            .filter(|country| {
+                query.is_empty()
+                    || country.name.to_lowercase().contains(&query)
+                    || country.code.to_lowercase() == query
+            })
+            .collect();
+        let rows: Vec<(String, String, bool, bool)> = countries
+            .into_iter()
+            .map(|country| {
+                (
+                    country.code.clone(),
+                    country.name.clone(),
+                    country.locked,
+                    country.servers.iter().any(|server| !server.quarantined),
+                )
+            })
+            .collect();
+        let selected_code = self.selected.clone();
+        let fastest_selected = selected_code.is_none();
+        let locations_empty = rows.is_empty();
+        let app = cx.entity().downgrade();
+        let has_query = !self.locations_query.trim().is_empty();
+
+        let fastest_row = div()
+            .id("choose-fastest")
+            .role(gpui::Role::Button)
+            .aria_label("Fastest")
+            .w_full()
+            .h(px(56.))
+            .flex_shrink_0()
+            .rounded(px(10.))
+            .border_1()
+            .border_color(rgb(if fastest_selected {
+                ACCENT_BORDER
+            } else {
+                BORDER
+            }))
+            .bg(rgb(if fastest_selected {
+                ACCENT_SOFT
+            } else {
+                PANEL
+            }))
+            .px(px(12.))
+            .flex()
+            .items_center()
+            .gap(px(12.))
+            .when(can_select, |el| {
+                el.cursor_pointer()
+                    .hover(|style| style.border_color(rgb(BORDER_STRONG)))
+            })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if can_select {
+                    this.selected = None;
+                    this.connection_error = None;
+                    this.page = Page::Overview;
+                    this.reset_locations_search(cx);
+                    cx.notify();
+                }
+            }))
+            .child(
+                div()
+                    .size(px(30.))
+                    .flex_shrink_0()
+                    .rounded(px(7.))
+                    .bg(rgb(if fastest_selected {
+                        BACKGROUND
+                    } else {
+                        SURFACE_2
+                    }))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(icons::icon_colored(
+                        "bolt",
+                        14.,
+                        if fastest_selected { GREEN } else { MUTED },
+                    )),
             )
             .child(
                 div()
                     .flex_1()
                     .min_w(px(0.))
-                    .h_full()
                     .flex()
                     .flex_col()
+                    .gap(px(1.))
                     .child(
                         div()
+                            .text_size(px(14.))
+                            .font_weight(gpui::FontWeight::MEDIUM)
+                            .text_color(rgb(TEXT))
+                            .child("Fastest"),
+                    )
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(px(11.))
+                            .text_color(rgb(SUBTLE))
+                            .child("Automatically picks the best server"),
+                    ),
+            )
+            .when(fastest_selected, |el| {
+                el.child(icons::icon_colored("check", 16., GREEN))
+            });
+
+        let list = gpui::uniform_list(
+            "locations-scroll",
+            rows.len(),
+            move |range, _, _| {
+                range
+                    .map(|index| {
+                        let (code, name, locked, available) = &rows[index];
+                        let selected = selected_code.as_ref() == Some(code);
+                        div()
+                            .id(format!("country-{code}"))
+                            .role(gpui::Role::Button)
+                            .aria_label(name.clone())
+                            .w_full()
+                            .h(px(50.))
                             .flex()
-                            .justify_end()
                             .items_center()
+                            .gap(px(12.))
+                            .px(px(8.))
+                            .border_b_1()
+                            .border_color(rgb(BORDER))
+                            .when(selected, |el| el.bg(rgb(SURFACE_2)))
+                            .child(flags::badge(code, 24.))
                             .child(
                                 div()
                                     .flex_1()
-                                    .h(px(38.))
-                                    .on_mouse_down(gpui::MouseButton::Left, |_, window, _| {
-                                        window.start_window_move()
-                                    }),
+                                    .min_w(px(0.))
+                                    .truncate()
+                                    .text_size(px(14.))
+                                    .font_weight(if selected {
+                                        gpui::FontWeight::MEDIUM
+                                    } else {
+                                        gpui::FontWeight::NORMAL
+                                    })
+                                    .text_color(rgb(TEXT))
+                                    .child(name.clone()),
                             )
-                            .gap_1()
-                            .px(px(12.))
-                            .py(px(5.))
-                            .bg(rgb(PANEL))
-                            .border_b_1()
-                            .border_color(rgb(BORDER))
-                            .children(_window.window_controls().minimize.then(|| {
-                                window_button(WindowIcon::Minimize)
-                                    .on_click(|_, window, _| window.minimize_window())
-                            }))
-                            .children(_window.window_controls().maximize.then(|| {
-                                window_button(if _window.is_maximized() {
-                                    WindowIcon::Restore
-                                } else {
-                                    WindowIcon::Maximize
-                                })
-                                .on_click(|_, window, _| window.zoom_window())
-                            }))
-                            .child(window_button(WindowIcon::Close).on_click(
-                                cx.listener(|this, _, window, cx| this.close_window(window, cx)),
-                            )),
+                            .when(*locked, |el| {
+                                el.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .rounded(px(5.))
+                                        .border_1()
+                                        .border_color(rgb(ACCENT_BORDER))
+                                        .bg(rgb(ACCENT_SOFT))
+                                        .px(px(6.))
+                                        .py(px(2.))
+                                        .font_family(FONT_MONO)
+                                        .font_weight(gpui::FontWeight::MEDIUM)
+                                        .text_size(px(8.))
+                                        .letter_spacing(px(0.6))
+                                        .text_color(rgb(GREEN))
+                                        .child("PRO"),
+                                )
+                            })
+                            .when(selected, |el| {
+                                el.child(icons::icon_colored("check", 15., GREEN))
+                            })
+                            .when(can_change && *available, |el| {
+                                let app = app.clone();
+                                let code = code.clone();
+                                el.cursor_pointer()
+                                    .hover(|style| style.bg(rgb(SURFACE_2)))
+                                    .on_click(move |_, _, cx| {
+                                        let _ = app.update(cx, |this, cx| {
+                                            this.select_region(code.clone(), cx);
+                                        });
+                                    })
+                            })
+                    })
+                    .collect::<Vec<_>>()
+            },
+        )
+        .flex_1()
+        .min_h(px(0.))
+        .w_full();
+
+        div()
+            .flex()
+            .flex_1()
+            .min_w(px(0.))
+            .min_h(px(0.))
+            .h_full()
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .items_center()
+            .child(
+                div()
+                    .w_full()
+                    .max_w(px(540.))
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .px(px(24.))
+                    .pt(px(8.))
+                    .pb(px(8.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .pb(px(12.))
+                            .child(self.back_button(
+                                "locations-back",
+                                "Back",
+                                Page::Overview,
+                                cx,
+                            ))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .text_size(px(22.))
+                                    .font_weight(gpui::FontWeight::BOLD)
+                                    .text_color(rgb(TEXT))
+                                    .child("Locations"),
+                            ),
                     )
-                    .child(div().flex_1().min_h(px(0.)).overflow_hidden().child(page)),
+                    .child(
+                        div()
+                            .id("locations-search")
+                            .role(gpui::Role::TextInput)
+                            .aria_label("Search country")
+                            .key_context("TextInput")
+                            .track_focus(&self.locations_focus)
+                            .cursor(gpui::CursorStyle::IBeam)
+                            .w_full()
+                            .h(px(38.))
+                            .px(px(12.))
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .rounded(px(8.))
+                            .bg(rgb(PANEL))
+                            .border_1()
+                            .border_color(rgb(BORDER))
+                            .hover(|style| style.border_color(rgb(BORDER_STRONG)))
+                            .focus(|style| style.border_color(rgb(GREEN)))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.locations_focus.focus(window, cx);
+                            }))
+                            .on_key_down(cx.listener(|this, event, _, cx| {
+                                this.edit_locations_query(event, cx)
+                            }))
+                            .child(icons::icon_colored("search", 15., SUBTLE))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .truncate()
+                                    .font_family(FONT_MONO)
+                                    .text_size(px(12.))
+                                    .text_color(rgb(if self.locations_query.is_empty() {
+                                        SUBTLE
+                                    } else {
+                                        TEXT
+                                    }))
+                                    .child(if self.locations_query.is_empty() {
+                                        "Search country".to_owned()
+                                    } else {
+                                        self.locations_query.clone()
+                                    }),
+                            ),
+                    )
+                    .child(div().h(px(14.)).flex_shrink_0())
+                    .when_some(error, |el, error| {
+                        el.child(
+                            div()
+                                .id("regions-error")
+                                .role(gpui::Role::Status)
+                                .aria_label(error.clone())
+                                .w_full()
+                                .whitespace_normal()
+                                .pb(px(8.))
+                                .text_size(px(12.))
+                                .text_color(rgb(DANGER))
+                                .child(error),
+                        )
+                    })
+                    .child(section_label("RECOMMENDED"))
+                    .child(div().h(px(8.)).flex_shrink_0())
+                    .child(fastest_row)
+                    .child(div().h(px(18.)).flex_shrink_0())
+                    .child(section_label("ALL LOCATIONS"))
+                    .child(div().h(px(8.)).flex_shrink_0())
+                    .child(
+                        div()
+                            .w_full()
+                            .flex_1()
+                            .min_h(px(0.))
+                            .flex()
+                            .flex_col()
+                            .child(list)
+                            .when(locations_empty, |el| {
+                                el.child(
+                                    div()
+                                        .w_full()
+                                        .py(px(16.))
+                                        .text_size(px(12.))
+                                        .text_color(rgb(MUTED))
+                                        .child(if loading {
+                                            "Loading regions…"
+                                        } else if has_query {
+                                            "No locations match your search."
+                                        } else {
+                                            "No regions available."
+                                        }),
+                                )
+                            }),
+                    ),
             )
     }
-}
 
-impl FoxholeApp {
-    fn routing_page(&self, cx: &Context<Self>) -> impl IntoElement {
-        scroll_y("routing-scroll").w_full().min_w(px(0.)).overflow_x_hidden().flex().flex_1().h_full().flex_col().gap_4().px(px(32.)).py(px(24.))
-            .child(div().w_full().min_w(px(0.)).whitespace_normal().text_size(px(24.)).child("Routing rules"))
-            .child(div().text_size(px(13.)).text_color(rgb(MUTED))
-                .child("Choose what to do with a domain or IP range. Reconnect to apply saved rules."))
-            .child(div().flex().flex_col().gap_2().p(px(12.)).rounded(px(12.)).bg(rgb(PANEL))
-                .child(div().text_size(px(13.)).child("Add a routing rule"))
-                .child(div().flex().flex_wrap().gap_2().children(
-                    ROUTING_ACTIONS.into_iter().enumerate()
-                        .filter(|(index, _)| *index != 3 || cfg!(any(target_os = "linux", target_os = "windows", target_os = "macos")))
-                        .map(|(index, (id, label, _))| {
-                            button(id, label, index == self.routing_action).h(px(32.)).py(px(0.))
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.routing_action = index;
-                                    this.routing_target_focus.focus(window, cx);
-                                    cx.notify();
-                                }))
-                        })))
-                .child(div().flex().items_center().gap_2()
-                    .child(proxy_text_field(
-                        "routing-target",
-                        "Domain or IP range",
-                        if self.routing_target.is_empty() {
-                            if self.routing_action == 3 { "192.0.2.0/24" } else { "example.org" }
-                        } else {
-                            self.routing_target.as_str()
-                        },
-                        &self.routing_target_focus,
-                        220.,
-                    ).flex_1().min_w(px(0.))
-                        .when(self.routing_target.is_empty(), |el| el.text_color(rgb(MUTED)))
-                        .when(self.routing_target_selected, |el| el.bg(rgb(0x375740)))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.routing_target_selected = false;
-                            this.routing_target_focus.focus(window, cx);
-                            cx.notify();
-                        }))
-                        .on_key_down(cx.listener(|this, event, _, cx| this.edit_routing_target(event, cx))))
-                    .child(button("add-routing-rule", "Add rule", true).h(px(36.)).py(px(0.))
-                        .on_click(cx.listener(|this, _, _, cx| this.add_routing_target(cx))))))
-            .child(div().text_size(px(12.)).text_color(rgb(MUTED)).whitespace_normal()
-                .child(if cfg!(target_os = "linux") {
-                    "Kill Switch works in Tunnel mode on Linux. Explicit bypass rules still apply."
-                } else if cfg!(target_os = "windows") {
-                    "Kill Switch keeps traffic blocked if the tunnel helper stops. Disconnect to clear stale protection; explicit bypass rules still apply."
-                } else {
-                    "A system Kill Switch is unavailable in this desktop build."
-                }))
-            .when(self.routing_draft.is_none(), |el| {
-                el.child(div().flex().flex_wrap().gap_2().children([
-                    (routing::Feature::Ads, "shield-ads", "Ads blocking: on", "Ads blocking: off"),
-                    (routing::Feature::Malware, "shield-malware", "Malware blocking: on", "Malware blocking: off"),
-                    (routing::Feature::KillSwitch, "kill-switch", "Kill Switch: on", "Kill Switch: off"),
-                ].into_iter()
-                .filter(|(feature, ..)| cfg!(target_os = "linux") || !matches!(feature, routing::Feature::KillSwitch))
-                .map(|(feature, id, on, off)| {
-                    let enabled = self.routing_rules.enabled(feature);
-                    button(id, if enabled { on } else { off }, enabled)
-                        .on_click(cx.listener(move |this, _, _, cx| this.toggle_routing(feature, cx)))
-                })))
-            })
-            .child(format!("{} saved rules", self.routing_rules.len()))
-            .when_some(self.routing_status.clone(), |el, message| el.child(div().whitespace_normal().child(message)))
-            .when(self.routing_draft.is_none(), |el| el.child(
-                button("edit-routing", "Manage rules", true)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        match routing::read() {
-                            Ok(text) => {
-                                this.routing_draft = Some(text);
-                                this.routing_status = None;
-                            }
-                            Err(error) => this.routing_status = Some(error.into()),
-                        }
-                        cx.notify();
-                    }))))
-            .when_some(self.routing_draft.clone(), |el, draft| {
-                el.child(div().flex().flex_wrap().gap_2()
-                    .child(button("copy-routing", "Copy rules", false)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            if let Some(draft) = &this.routing_draft {
-                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(draft.clone()));
-                            }
-                        })))
-                    .child(button("paste-routing", "Paste rules", false)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                                match routing::Rules::parse(&text) {
-                                    Ok(_) if text.len() <= 65_536 => {
-                                        this.routing_draft = Some(text);
-                                        this.routing_status = None;
-                                    }
-                                    Ok(_) => this.routing_status = Some("Routing rules exceed 64 KiB.".into()),
-                                    Err(error) => this.routing_status = Some(error.into()),
-                                }
-                            } else {
-                                this.routing_status = Some("Clipboard has no text.".into());
-                            }
-                            cx.notify();
-                        })))
-                    .child(button("save-routing", "Save", true)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            if let Some(draft) = &this.routing_draft {
-                                match routing::save(draft) {
-                                    Ok(rules) => {
-                                        this.routing_rules = rules;
-                                        this.routing_draft = None;
-                                        this.routing_status = Some("Rules saved. Reconnect to apply them.".into());
-                                    }
-                                    Err(error) => this.routing_status = Some(error.into()),
-                                }
-                                cx.notify();
-                            }
-                        })))
-                    .child(button("cancel-routing", "Cancel", false)
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.routing_draft = None;
-                            this.routing_status = None;
-                            cx.notify();
-                        }))))
-                    .child(div().flex().flex_col().gap_2().children(
-                        draft.lines().enumerate().filter(|(_, line)| !line.trim().is_empty())
-                            .map(|(index, line)| div().flex().items_center().gap_2()
-                                .child(div().flex_1().min_w(px(0.)).whitespace_normal().child(line.to_owned()))
-                                .child(div().id(("remove-rule", index)).role(gpui::Role::Button)
-                                    .aria_label(format!("Remove rule {}", index + 1))
-                                    .cursor_pointer().px(px(8.)).child("×")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if let Some(draft) = &mut this.routing_draft {
-                                            *draft = draft.lines().enumerate()
-                                                .filter(|(line, _)| *line != index)
-                                                .map(|(_, line)| line).collect::<Vec<_>>().join("\n");
+    fn account_page(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
+        let signed_in = self.account.is_some();
+        let can_verify = signed_in && !self.account_busy && !self.connecting;
+        let show_region = signed_in && !self.account_busy;
+        let show_signout = signed_in && !self.connecting;
+
+        div()
+            .w_full()
+            .h_full()
+            .flex()
+            .flex_1()
+            .min_w(px(0.))
+            .min_h(px(0.))
+            .flex_col()
+            .items_center()
+            .child(
+                div()
+                    .w_full()
+                    .max_w(px(540.))
+                    .flex()
+                    .flex_col()
+                    .flex_shrink_0()
+                    .px(px(24.))
+                    .pt(px(8.))
+                    .pb(px(14.))
+                    .child(self.page_header("Mozilla account", "account-back", cx)),
+            )
+            .child(
+                scroll_y("account-scroll")
+                    .w_full()
+                    .flex()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .min_h(px(0.))
+                    .overflow_x_hidden()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .child(
+                        div()
+                            .w_full()
+                            .max_w(px(540.))
+                            .flex()
+                            .flex_col()
+                            .flex_shrink_0()
+                            .px(px(24.))
+                            .pt(px(10.))
+                            .pb(px(32.))
+                            .child(
+                                div()
+                                    .whitespace_normal()
+                                    .text_size(px(12.))
+                                    .text_color(rgb(MUTED))
+                                    .child("Foxray uses the sign-in already stored by Firefox. Your password is never requested here."),
+                            )
+                            .child(
+                                div()
+                                    .mt(px(20.))
+                                    .w_full()
+                                    .whitespace_normal()
+                                    .text_size(px(16.))
+                                    .font_weight(gpui::FontWeight::MEDIUM)
+                                    .text_color(rgb(TEXT))
+                                    .child(self.account_status.clone()),
+                            )
+                            .child(
+                                div()
+                                    .mt(px(14.))
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap(px(8.))
+                                    .child(
+                                        button("open-firefox", "Open Firefox sign-in", false)
+                                            .h(px(36.))
+                                            .text_size(px(12.))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.open_firefox(cx)
+                                            })),
+                                    )
+                                    .child(
+                                        button("check-firefox", "Check Firefox sign-in", false)
+                                            .h(px(36.))
+                                            .text_size(px(12.))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.check_account(cx)
+                                            })),
+                                    ),
+                            )
+                            .when(can_verify, |el| {
+                                el.child(
+                                    button("verify-mozilla", "Verify Mozilla VPN access", true)
+                                        .mt(px(10.))
+                                        .w_full()
+                                        .h(px(38.))
+                                        .text_size(px(12.))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.authorize_mozilla(cx)
+                                        })),
+                                )
+                            })
+                            .when(show_region, |el| {
+                                el.child(
+                                    button("to-regions", "Choose a VPN region", false)
+                                        .mt(px(8.))
+                                        .w_full()
+                                        .h(px(38.))
+                                        .text_size(px(12.))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.page = Page::Overview;
                                             cx.notify();
-                                        }
-                                    }))))))
-            })
+                                        })),
+                                )
+                            })
+                            .child(div().mt(px(18.)).w_full().h(px(1.)).bg(rgb(BORDER)))
+                            .child(
+                                div()
+                                    .mt(px(12.))
+                                    .w_full()
+                                    .whitespace_normal()
+                                    .text_size(px(11.))
+                                    .text_color(rgb(SUBTLE))
+                                    .child("The session token stays local. The VPN permission request is signed and sent directly to Mozilla; the temporary access token is discarded after validation."),
+                            )
+                            .child(
+                                div()
+                                    .mt(px(12.))
+                                    .w_full()
+                                    .flex()
+                                    .items_start()
+                                    .gap(px(8.))
+                                    .child(
+                                        div()
+                                            .mt(px(2.))
+                                            .child(icons::icon_colored("alert", 13., WARNING)),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w(px(0.))
+                                            .whitespace_normal()
+                                            .text_size(px(11.))
+                                            .text_color(rgb(MUTED))
+                                            .child("Verify checks whether Mozilla issues a VPN pass. To start forwarding traffic, choose a region and connect from Overview."),
+                                    ),
+                            )
+                            .when(show_signout, |el| {
+                                el.child(
+                                    button("sign-out-sidebar", "Sign out of Foxray", false)
+                                        .mt(px(20.))
+                                        .w_full()
+                                        .h(px(36.))
+                                        .text_size(px(12.))
+                                        .on_click(cx.listener(|this, _, _, cx| this.sign_out(cx))),
+                                )
+                            }),
+                    ),
+            )
     }
 
     fn edit_routing_target(&mut self, event: &gpui::KeyDownEvent, cx: &mut Context<Self>) {
         let key = event.keystroke.key.as_str();
+        if key == "escape" {
+            self.navigate_back(cx);
+            return;
+        }
         let shortcut = event.keystroke.modifiers.control || event.keystroke.modifiers.platform;
         if key == "enter" {
             self.add_routing_target(cx);
@@ -1788,972 +3930,92 @@ impl FoxholeApp {
         })
         .detach();
     }
-
-    #[cfg(target_os = "linux")]
-    fn app_controls(&self, cx: &Context<Self>) -> impl IntoElement {
-        div()
-            .h(px(36.))
-            .flex_shrink_0()
-            .flex()
-            .items_center()
-            .gap_2()
-            .child(
-                button("app-vpn", "Launch app through VPN", false)
-                    .h(px(36.))
-                    .on_click(cx.listener(|this, _, _, cx| this.launch_app(cx))),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(0.))
-                    .h(px(18.))
-                    .truncate()
-                    .text_size(px(12.))
-                    .text_color(rgb(MUTED))
-                    .child(if self.app_launch_busy {
-                        "Opening isolated app…".to_owned()
-                    } else {
-                        self.connection
-                            .as_ref()
-                            .filter(|connection| !connection.apps.is_empty())
-                            .map(|connection| {
-                                format!(
-                                    "Launched in VPN: {}",
-                                    connection
-                                        .apps
-                                        .iter()
-                                        .map(|app| app.name.as_str())
-                                        .collect::<Vec<_>>()
-                                        .join(", ")
-                                )
-                            })
-                            .unwrap_or_default()
-                    }),
-            )
-    }
-
-    fn overview_page(&mut self, side_by_side: bool, cx: &mut Context<Self>) -> impl IntoElement {
-        let loading = self.locations_busy;
-        let error = self.locations_error.clone();
-        let connected = self.connection.as_ref();
-        let can_select =
-            connected.is_none() && !self.connecting && !self.disconnecting && !self.installing;
-        let can_edit_proxy = can_select && !self.whole_system;
-        let card_error = self
-            .connection_error
-            .clone()
-            .or_else(|| self.proxy_config_error.clone())
-            .or_else(|| {
-                connected
-                    .filter(|connection| connection.recovering)
-                    .map(|_| "Reconnecting to the same country…".into())
-            });
-        let location = connected
-            .filter(|connection| !connection.failed)
-            .map(|connection| connection.country.as_str())
-            .unwrap_or(if self.connecting {
-                "Connecting…"
-            } else {
-                "Not connected"
-            })
-            .to_owned();
-        let flag_code = connected
-            .filter(|connection| !connection.failed)
-            .map(|connection| connection.country_code.as_str());
-        let proxy_local = connected
-            .filter(|connection| !connection.failed && !self.whole_system)
-            .map(|connection| connection.proxy.local);
-        let server_endpoint = connected
-            .filter(|connection| !connection.failed)
-            .map(|connection| (connection.proxy.upstream, connection.country_code.clone()));
-        let (down, up) = self.speeds;
-        let total = self
-            .traffic
-            .map(|(_, down, up)| (down, up))
-            .unwrap_or_default();
-
-        let connection_card = div()
-            .rounded(px(16.))
-            .bg(rgb(PANEL))
-            .border_1()
-            .border_color(rgb(BORDER))
-            .relative()
-            .overflow_hidden()
-            .min_w(px(0.))
-            .p(px(10.))
-            .h(px(186.))
-            .flex_shrink_0()
-            .flex()
-            .flex_col()
-            .gap_1()
-            .when_some(flag_code, |el, code| {
-                el.child(
-                    div().absolute().inset_0().child(
-                        gpui::img(format!("wideflags/{}.png", code.to_ascii_lowercase()))
-                            .size_full()
-                            .object_fit(gpui::ObjectFit::Cover)
-                            .opacity(0.20),
-                    ),
-                )
-            })
-            .child(
-                div()
-                    .relative()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .child(
-                        div()
-                            .relative()
-                            .size(px(28.))
-                            .flex_shrink_0()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .when_some(flag_code, |el, code| el.child(flags::badge(code, 24.))),
-                    )
-                    .child(
-                        div()
-                            .relative()
-                            .id("vpn-location")
-                            .role(gpui::Role::Status)
-                            .aria_label(format!("VPN location: {location}"))
-                            .flex_1()
-                            .min_w(px(0.))
-                            .h(px(24.))
-                            .flex()
-                            .items_center()
-                            .truncate()
-                            .text_size(px(17.))
-                            .child(location),
-                    )
-                    .child({
-                        let disconnect = connected.is_some() || self.connecting;
-                        let active = connected
-                            .is_some_and(|connection| !connection.failed && !connection.recovering);
-                        let pending = self.disconnecting;
-                        div()
-                            .relative()
-                            .id("vpn-power")
-                            .role(gpui::Role::Button)
-                            .aria_label(if pending {
-                                "VPN connection in progress"
-                            } else if disconnect {
-                                "Disconnect VPN"
-                            } else {
-                                "Connect VPN"
-                            })
-                            .size(px(56.))
-                            .flex_shrink_0()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(28.))
-                            .cursor_pointer()
-                            .bg(rgb(if active { GREEN } else { PANEL_HIGHLIGHT }))
-                            .border_1()
-                            .border_color(rgb(if active { GREEN } else { BORDER }))
-                            .text_color(rgb(if active { BACKGROUND } else { TEXT }))
-                            .child(icons::icon_sized(
-                                if disconnect { "power-active" } else { "power" },
-                                34.,
-                            ))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if pending {
-                                    return;
-                                } else if disconnect {
-                                    this.disconnect(cx);
-                                } else {
-                                    this.connect(cx);
-                                }
-                            }))
-                    }),
-            )
-            .child(
-                div()
-                    .relative()
-                    .h(px(36.))
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        button("proxy-mode", "Proxy mode", !self.whole_system)
-                            .h(px(36.))
-                            .py(px(0.))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if can_select {
-                                    this.whole_system = false;
-                                    cx.notify();
-                                }
-                            })),
-                    )
-                    .when(
-                        cfg!(any(target_os = "linux", target_os = "windows", target_os = "macos")),
-                        |el| {
-                            el.child(
-                                button("tun-mode", "Tunnel mode", self.whole_system)
-                                    .h(px(36.))
-                                    .py(px(0.))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if can_select {
-                                            this.whole_system = true;
-                                            cx.notify();
-                                        }
-                                    })),
-                            )
-                        },
-                    ),
-            )
-            .child(
-                div()
-                    .relative()
-                    .h(px(36.))
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .relative()
-                            .id("connection-status")
-                            .role(gpui::Role::Status)
-                            .flex_1()
-                            .min_w(px(0.))
-                            .text_size(px(12.))
-                            .text_color(rgb(if card_error.is_some() {
-                                0xffb8a8
-                            } else {
-                                MUTED
-                            }))
-                            .truncate()
-                            .when_some(
-                                card_error.or_else(|| self.ping_result.clone()),
-                                |el, status| el.aria_label(status.clone()).child(status),
-                            ),
-                    )
-                    .when(self.installing, |el| {
-                        el.child("Waiting for administrator permission…")
-                    })
-                    .when(
-                        can_select && self.whole_system && !self.helper_installed,
-                        |el| {
-                            #[cfg(any(target_os = "linux", target_os = "macos"))]
-                            return el.child(
-                                button(
-                                    "install-helper",
-                                    if cfg!(target_os = "macos") { "Set up Mac tunnel" } else { "Install system tunnel helper" },
-                                    true,
-                                )
-                                    .on_click(
-                                        cx.listener(|this, _, _, cx| this.install_helper(cx)),
-                                    ),
-                            );
-                            #[cfg(target_os = "windows")]
-                            el
-                        },
-                    )
-                    .when(connected.is_some() && !self.whole_system, |el| {
-                        #[cfg(target_os = "linux")]
-                        return el.child(self.app_controls(cx));
-                        #[cfg(not(target_os = "linux"))]
-                        el
-                    }),
-            )
-            .child(
-                div()
-                    .relative()
-                    .h(px(22.))
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .when(server_endpoint.is_some(), |el| {
-                        el.rounded(px(6.)).px(px(6.)).bg(gpui::rgba(0x17321fbb))
-                    })
-                    .text_size(px(12.))
-                    .text_color(rgb(MUTED))
-                    .when_some(server_endpoint.as_ref(), |el, (_, code)| {
-                        el.child(flags::badge(code, 20.))
-                    })
-                    .child(div().flex_1().min_w(px(0.)).truncate().child(
-                        match server_endpoint.as_ref() {
-                            Some((addr, _)) => format!("VPN server · {addr}"),
-                            None => "VPN server · —".to_owned(),
-                        },
-                    )),
-            );
-        let local_proxy = div()
-            .h(px(66.))
-            .flex_shrink_0()
-            .flex()
-            .items_center()
-            .gap_3()
-            .px(px(12.))
-            .rounded(px(14.))
-            .border_1()
-            .border_color(rgb(BORDER))
-            .bg(rgb(PANEL))
-            .child(
-                div()
-                    .w(px(92.))
-                    .flex()
-                    .flex_col()
-                    .flex_shrink_0()
-                    .child(div().truncate().text_size(px(13.)).child("Local proxy"))
-                    .child(
-                        div()
-                            .truncate()
-                            .text_size(px(11.))
-                            .text_color(rgb(if proxy_local.is_some() { GREEN } else { MUTED }))
-                            .child(if self.whole_system {
-                                "Inactive in tunnel"
-                            } else if self.proxy_ip.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_unspecified()) {
-                                "LAN access without authentication"
-                            } else if proxy_local.is_some() {
-                                "Listening"
-                            } else {
-                                "SOCKS5 / HTTP"
-                            }),
-                    ),
-            )
-            .child(proxy_field_group(
-                "IP address",
-                proxy_text_field(
-                    "proxy-listen-ip",
-                    "Local proxy IP address",
-                    &self.proxy_ip,
-                    &self.proxy_ip_focus,
-                    142.,
-                )
-                .when(!can_edit_proxy, |el| {
-                    el.bg(rgb(PANEL)).text_color(rgb(MUTED))
-                })
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    if can_edit_proxy {
-                        this.proxy_ip_focus.focus(window, cx)
-                    }
-                }))
-                .on_key_down(cx.listener(|this, event, _, cx| {
-                    this.edit_proxy_field(ProxyField::Ip, event, cx)
-                })),
-            ))
-            .child(proxy_field_group(
-                "Port",
-                proxy_text_field(
-                    "proxy-listen-port",
-                    "Local proxy port",
-                    &self.proxy_port,
-                    &self.proxy_port_focus,
-                    72.,
-                )
-                .when(!can_edit_proxy, |el| {
-                    el.bg(rgb(PANEL)).text_color(rgb(MUTED))
-                })
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    if can_edit_proxy {
-                        this.proxy_port_focus.focus(window, cx)
-                    }
-                }))
-                .on_key_down(cx.listener(|this, event, _, cx| {
-                    this.edit_proxy_field(ProxyField::Port, event, cx)
-                })),
-            ))
-            .when(cfg!(any(target_os = "linux", target_os = "windows", target_os = "macos")), |el| {
-                el.child(
-                    div()
-                        .w(px(132.))
-                        .flex_shrink_0()
-                        .flex()
-                        .flex_col()
-                        .gap_1()
-                        .child(
-                            button("system-proxy", "System proxy", self.use_system_proxy)
-                                .h(px(32.))
-                                .py(px(0.))
-                                .px(px(8.))
-                                .w_full()
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.toggle_system_proxy(cx);
-                                })),
-                        )
-                )
-            });
-        let metrics = div()
-            .flex()
-            .gap_2()
-            .min_w(px(0.))
-            .when(side_by_side, |el| {
-                el.w(gpui::relative(0.35))
-                    .h(px(262.))
-                    .flex_shrink_0()
-                    .flex_col()
-            })
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(0.))
-                    .h(px(112.))
-                    .flex_shrink_0()
-                    .rounded(px(14.))
-                    .bg(rgb(PANEL))
-                    .border_1()
-                    .border_color(rgb(BORDER))
-                    .p(px(10.))
-                    .flex()
-                    .flex_col()
-                    .gap_1()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(div().text_size(px(12.)).text_color(rgb(MUTED)).child(
-                                if connected.is_some() && !self.whole_system {
-                                    "Proxy IP"
-                                } else {
-                                    "IP"
-                                },
-                            ))
-                            .child(
-                                icon_button(
-                                    "refresh-ip",
-                                    if self.ip_busy {
-                                        "Refreshing IP"
-                                    } else {
-                                        "Refresh IP"
-                                    },
-                                    false,
-                                )
-                                .size(px(32.))
-                                .on_click(cx.listener(|this, _, _, cx| this.refresh_ip(cx))),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id("reveal-ip")
-                            .role(gpui::Role::Button)
-                            .aria_label(if self.ip_revealed {
-                                "Hide IP address"
-                            } else {
-                                "Reveal IP address"
-                            })
-                            .h(px(30.))
-                            .flex_shrink_0()
-                            .min_w(px(0.))
-                            .cursor_pointer()
-                            .text_size(px(16.))
-                            .whitespace_normal()
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if this.public_ip.is_some() {
-                                    this.ip_revealed = !this.ip_revealed;
-                                    cx.notify();
-                                }
-                            }))
-                            .child(
-                                self.public_ip
-                                    .as_ref()
-                                    .map(|ip| {
-                                        if self.ip_revealed {
-                                            ip.address.to_string()
-                                        } else {
-                                            match ip.address {
-                                                std::net::IpAddr::V4(addr) => {
-                                                    let [a, b, ..] = addr.octets();
-                                                    format!("{a}.{b}.**.**")
-                                                }
-                                                std::net::IpAddr::V6(addr) => {
-                                                    let [a, b, ..] = addr.segments();
-                                                    format!("{a:x}:{b:x}:••••")
-                                                }
-                                            }
-                                        }
-                                    })
-                                    .unwrap_or_else(|| {
-                                        if self.ip_busy {
-                                            "Checking IP…".into()
-                                        } else {
-                                            "IP unavailable".into()
-                                        }
-                                    }),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .text_color(rgb(MUTED))
-                            .h(px(18.))
-                            .min_w(px(0.))
-                            .truncate()
-                            .child(
-                                self.ip_error
-                                    .as_ref()
-                                    .map(|error| error.to_string())
-                                    .unwrap_or_else(|| {
-                                        self.public_ip
-                                            .as_ref()
-                                            .map(|ip| {
-                                                [&ip.place, &ip.network]
-                                                    .into_iter()
-                                                    .filter(|text| !text.is_empty())
-                                                    .map(String::as_str)
-                                                    .collect::<Vec<_>>()
-                                                    .join(" · ")
-                                            })
-                                            .filter(|details| !details.is_empty())
-                                            .unwrap_or_else(|| {
-                                                if self.ip_busy {
-                                                    "Checking network…".to_owned()
-                                                } else {
-                                                    "Network details unavailable".to_owned()
-                                                }
-                                            })
-                                    }),
-                            ),
-                    ),
-            )
-            .child(metric(
-                if connected.is_some() {
-                    "VPN"
-                } else {
-                    "Network"
-                },
-                format!("↓ {} /s    ↑ {} /s", bytes(down), bytes(up)),
-                if connected.is_some() {
-                    format!("Session · ↓ {}   ↑ {}", bytes(total.0), bytes(total.1))
-                } else {
-                    "—".to_owned()
-                },
-            ));
-
-        div()
-            .flex()
-            .flex_1()
-            .min_w(px(0.))
-            .min_h(px(0.))
-            .h_full()
-            .overflow_hidden()
-            .flex_col()
-            .px(px(24.))
-            .py(px(12.))
-            .gap_3()
-            .when_some(self.available_update.clone(), |el, (version, url)| {
-                el.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_3()
-                        .child(format!("Foxray {version} is available"))
-                        .child(
-                            button("download-update", "Get update", true)
-                                .on_click(cx.listener(move |_, _, _, cx| cx.open_url(&url))),
-                        ),
-                )
-            })
-            .child(
-                div()
-                    .flex()
-                    .flex_shrink_0()
-                    .gap_2()
-                    .when(!side_by_side, |el| el.flex_col())
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .min_w(px(0.))
-                            .gap(px(10.))
-                            .when(side_by_side, |el| el.flex_1())
-                            .child(connection_card)
-                            .child(local_proxy),
-                    )
-                    .child(metrics),
-            )
-            .child(
-                div()
-                    .flex()
-                    .justify_between()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div()
-                            .text_size(px(19.))
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .child("VPN regions"),
-                    )
-                    .child(
-                        div()
-                            .id("regions-error")
-                            .role(gpui::Role::Status)
-                            .flex_1()
-                            .min_w(px(0.))
-                            .truncate()
-                            .text_size(px(12.))
-                            .text_color(rgb(0xffb8a8))
-                            .when_some(error, |el, error| {
-                                el.aria_label(error.clone()).child(error)
-                            }),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(
-                                icon_button(
-                                    "ping-region",
-                                    if self.ping_busy {
-                                        "Pinging regions"
-                                    } else {
-                                        "Ping all regions"
-                                    },
-                                    true,
-                                )
-                                .on_click(cx.listener(|this, _, _, cx| this.ping_region(cx))),
-                            )
-                            .child(
-                                icon_button(
-                                    "reload-regions",
-                                    if self.locations_busy {
-                                        "Refreshing regions"
-                                    } else {
-                                        "Refresh regions"
-                                    },
-                                    false,
-                                )
-                                .on_click(cx.listener(|this, _, _, cx| this.refresh_regions(cx))),
-                            ),
-                    ),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .overflow_hidden()
-                    .flex_1()
-                    .min_h(px(0.))
-                    .overflow_x_hidden()
-                    .rounded(px(12.))
-                    .border_1()
-                    .border_color(rgb(BORDER))
-                    .bg(rgb(PANEL))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .flex_1()
-                            .min_h(px(0.))
-                            .child(
-                                div()
-                                    .id("choose-fastest")
-                                    .role(gpui::Role::Button)
-                                    .aria_label("Fastest")
-                                    .flex()
-                                    .items_center()
-                                    .gap_3()
-                                    .px(px(16.))
-                                    .py(px(12.))
-                                    .bg(rgb(if self.selected.is_none() {
-                                        PANEL_HIGHLIGHT
-                                    } else {
-                                        PANEL
-                                    }))
-                                    .when(can_select, |el| el.cursor_pointer())
-                                    .child(div().text_size(px(18.)).child("◎"))
-                                    .child(div().flex_1().child("Fastest"))
-                                    .child(
-                                        div()
-                                            .w(px(36.))
-                                            .text_size(px(12.))
-                                            .text_color(rgb(MUTED))
-                                            .when(self.ping_busy, |el| el.child("···")),
-                                    )
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if can_select {
-                                            this.selected = None;
-                                            this.reset_ping();
-                                            this.connection_error = None;
-                                            cx.notify();
-                                        }
-                                    })),
-                            )
-                            .when(self.locations.is_empty(), |el| {
-                                el.child(div().w_full().p(px(14.)).child(if loading {
-                                    "Loading regions…"
-                                } else {
-                                    "No regions available."
-                                }))
-                            })
-                            .child({
-                                let mut countries: Vec<_> = self.locations.iter().collect();
-                                if !self.latencies.is_empty() {
-                                    countries.sort_by(|left, right| {
-                                        let left_time =
-                                            self.latencies.get(&left.code).copied().flatten();
-                                        let right_time =
-                                            self.latencies.get(&right.code).copied().flatten();
-                                        match (left_time, right_time) {
-                                            (Some(a), Some(b)) => {
-                                                a.cmp(&b).then_with(|| left.name.cmp(&right.name))
-                                            }
-                                            (Some(_), None) => std::cmp::Ordering::Less,
-                                            (None, Some(_)) => std::cmp::Ordering::Greater,
-                                            (None, None) => left.name.cmp(&right.name),
-                                        }
-                                    });
-                                }
-                                let rows: Vec<_> = countries
-                                    .into_iter()
-                                    .map(|country| {
-                                        (
-                                            country.code.clone(),
-                                            country.name.clone(),
-                                            country.locked,
-                                            country
-                                                .servers
-                                                .iter()
-                                                .any(|server| !server.quarantined),
-                                        )
-                                    })
-                                    .collect();
-                                let selected_code = self.selected.clone();
-                                let ping_busy = self.ping_busy;
-                                let latencies = self.latencies.clone();
-                                let can_change =
-                                    !self.connecting && !self.disconnecting && !self.installing;
-                                let app = cx.entity().downgrade();
-                                gpui::uniform_list(
-                                    "regions-scroll",
-                                    rows.len(),
-                                    move |range, _, _| {
-                                        rows[range]
-                                            .iter()
-                                            .map(|(code, name, locked, available)| {
-                                                let selected = selected_code.as_ref() == Some(code);
-                                                let latency = if ping_busy && *available {
-                                                    "···".to_owned()
-                                                } else {
-                                                    match latencies.get(code) {
-                                                        Some(Some(value)) => {
-                                                            format!(
-                                                                "{:.0} ms",
-                                                                value.as_secs_f64() * 1000.0
-                                                            )
-                                                        }
-                                                        Some(None) => "Timeout".to_owned(),
-                                                        None => "—".to_owned(),
-                                                    }
-                                                };
-                                                div()
-                                                    .id(format!("country-{code}"))
-                                                    .role(gpui::Role::Button)
-                                                    .aria_label(format!("{} {}", name, latency))
-                                                    .w_full()
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap_3()
-                                                    .px(px(16.))
-                                                    .h(px(44.))
-                                                    .border_t_1()
-                                                    .border_color(rgb(BORDER))
-                                                    .bg(rgb(if selected {
-                                                        PANEL_HIGHLIGHT
-                                                    } else {
-                                                        PANEL
-                                                    }))
-                                                    .child(flags::badge(code, 24.))
-                                                    .child(
-                                                        div()
-                                                            .flex_1()
-                                                            .min_w(px(0.))
-                                                            .truncate()
-                                                            .child(name.clone()),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .w(px(12.))
-                                                            .text_size(px(9.))
-                                                            .text_color(rgb(MUTED))
-                                                            .when(*locked, |el| el.child("$")),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .w(px(64.))
-                                                            .text_size(px(12.))
-                                                            .text_color(rgb(
-                                                                if latency == "Timeout" {
-                                                                    MUTED
-                                                                } else {
-                                                                    GREEN
-                                                                },
-                                                            ))
-                                                            .child(latency),
-                                                    )
-                                                    .when(can_change && *available, |el| {
-                                                        el.cursor_pointer()
-                                                            .hover(|style| {
-                                                                style.bg(rgb(PANEL_HIGHLIGHT))
-                                                            })
-                                                            .on_click({
-                                                                let app = app.clone();
-                                                                let code = code.clone();
-                                                                move |_, _, cx| {
-                                                                    let _ = app.update(
-                                                                        cx,
-                                                                        |this, cx| {
-                                                                            this.select_region(
-                                                                                code.clone(),
-                                                                                cx,
-                                                                            )
-                                                                        },
-                                                                    );
-                                                                }
-                                                            })
-                                                    })
-                                            })
-                                            .collect::<Vec<_>>()
-                                    },
-                                )
-                                .flex_1()
-                                .min_h(px(0.))
-                            }),
-                    ),
-            )
-    }
-
-    fn account_page(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        scroll_y("account-scroll")
-            .flex()
-            .flex_1()
-            .min_w(px(0.))
-            .h_full()
-            .overflow_x_hidden()
-            .flex_col()
-            .px(px(42.))
-            .py(px(34.))
-            .gap_5()
-            .child(div().text_size(px(26.)).font_weight(gpui::FontWeight::SEMIBOLD).child("Mozilla account"))
-            .child(
-                div()
-                    .w_full()
-                    .min_w(px(0.))
-                    .whitespace_normal()
-                    .text_size(px(14.))
-                    .text_color(rgb(MUTED))
-                    .child("Foxray uses the sign-in already stored by Firefox. Your password is never requested here."),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .min_w(px(0.))
-                    .rounded(px(18.))
-                    .border_1()
-                    .border_color(rgb(BORDER))
-                    .bg(rgb(PANEL))
-                    .p(px(24.))
-                    .flex()
-                    .flex_col()
-                    .gap_4()
-                    .child(div().text_size(px(13.)).text_color(rgb(MUTED)).child("FIREFOX SIGN-IN"))
-                    .child(
-                        div()
-                            .w_full()
-                            .whitespace_normal()
-                            .text_size(px(16.))
-                            .font_weight(gpui::FontWeight::MEDIUM)
-                            .child(self.account_status.clone()),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .gap_3()
-                            .child(button("open-firefox", "Open Firefox sign-in", false)
-                                .on_click(cx.listener(|this, _, _, cx| this.open_firefox(cx))))
-                            .child(button("check-firefox", "Check Firefox sign-in", false)
-                                .on_click(cx.listener(|this, _, _, cx| this.check_account(cx)))),
-                    )
-                    .when(self.account.is_some() && !self.account_busy && !self.connecting, |el| el.child(
-                        button("verify-mozilla", "Verify Mozilla VPN access", true)
-                            .w_full().on_click(cx.listener(|this, _, _, cx| this.authorize_mozilla(cx)))))
-                    .when(self.account.is_some() && !self.account_busy, |el| el.child(
-                        button("to-regions", "Choose a VPN region", false).w_full()
-                            .on_click(cx.listener(|this, _, _, cx| { this.page = Page::Overview; cx.notify(); }))))
-                    .child(
-                        div()
-                            .w_full()
-                            .whitespace_normal()
-                            .text_size(px(12.))
-                            .text_color(rgb(MUTED))
-                            .child("The session token stays local. The VPN permission request is signed and sent directly to Mozilla; the temporary access token is discarded after validation."),
-                    ),
-            )
-            .child(
-                div()
-                .w_full()
-                .whitespace_normal()
-                    .rounded(px(12.))
-                    .border_1()
-                    .border_color(rgb(0x59452b))
-                    .bg(rgb(0x211d16))
-                    .p(px(16.))
-                    .text_size(px(13.))
-                    .text_color(rgb(0xe5c98e))
-                    .child("Verify checks whether Mozilla issues a VPN pass. To start forwarding traffic, choose a region and connect from Overview."),
-            )
-    }
 }
 
-fn nav_item(label: &'static str, active: bool) -> impl IntoElement {
+fn section_label(label: &'static str) -> impl IntoElement {
     div()
-        .w_full()
-        .rounded(px(10.))
-        .bg(rgb(if active { PANEL_HIGHLIGHT } else { BACKGROUND }))
-        .px(px(12.))
-        .py(px(11.))
-        .mb(px(5.))
-        .text_size(px(13.))
-        .text_color(rgb(if active { GREEN } else { MUTED }))
+        .font_family(FONT_MONO)
+        .font_weight(gpui::FontWeight::MEDIUM)
+        .text_size(px(10.))
+        .letter_spacing(px(1.2))
+        .text_color(rgb(SUBTLE))
         .child(label)
 }
 
 fn button(id: &'static str, label: &'static str, primary: bool) -> gpui::Stateful<gpui::Div> {
+    let icon = match id {
+        "connect" | "disconnect" => Some("power"),
+        "sign-out-sidebar" => Some("logout"),
+        "open-firefox" | "app-vpn" => Some("external"),
+        "refresh-regions" => Some("refresh"),
+        "download-update" => Some("download"),
+        "copy-routing" => Some("copy"),
+        "paste-routing" => Some("paste"),
+        "save-routing" => Some("check"),
+        "verify-mozilla" => Some("shield"),
+        _ => None,
+    };
+    let fg = if primary { ON_ACCENT } else { TEXT };
     div()
         .id(id)
         .role(gpui::Role::Button)
         .aria_label(label)
-        .rounded(px(12.))
-        .bg(rgb(if primary { GREEN } else { PANEL_HIGHLIGHT }))
+        .rounded(px(8.))
+        .bg(rgb(if primary { GREEN } else { SURFACE_2 }))
         .border_1()
         .border_color(rgb(if primary { GREEN } else { BORDER }))
-        .px(px(17.))
-        .py(px(11.))
-        .text_color(rgb(if primary { BACKGROUND } else { TEXT }))
-        .font_weight(gpui::FontWeight::BOLD)
+        .px(px(14.))
+        .py(px(8.))
+        .text_color(rgb(fg))
+        .font_family(FONT_SANS)
+        .font_weight(if primary {
+            gpui::FontWeight::BOLD
+        } else {
+            gpui::FontWeight::MEDIUM
+        })
+        .text_size(px(13.))
         .flex()
         .items_center()
         .justify_center()
-        .gap_2()
+        .gap(px(8.))
         .cursor_pointer()
-        .when_some(
-            match id {
-                "connect" | "disconnect" => Some("power"),
-                "sign-out-sidebar" => Some("logout"),
-                "open-firefox" | "app-vpn" => Some("external"),
-                "refresh-regions" => Some("refresh"),
-                _ => None,
-            },
-            |el, icon| el.child(icons::icon(icon)),
-        )
+        .hover(move |style| {
+            if primary {
+                style.bg(rgb(ACCENT_PRESS)).border_color(rgb(ACCENT_PRESS))
+            } else {
+                style.bg(rgb(SURFACE_HOVER)).border_color(rgb(BORDER_STRONG))
+            }
+        })
+        .when_some(icon, |el, icon| {
+            el.child(icons::icon_colored(
+                icon,
+                15.,
+                if primary { ON_ACCENT } else { MUTED },
+            ))
+        })
         .child(label)
 }
 
-fn proxy_field_group(label: &'static str, field: impl IntoElement) -> impl IntoElement {
+fn toggle_pill(enabled: bool) -> impl IntoElement {
     div()
-        .flex()
-        .flex_col()
+        .w(px(42.))
+        .h(px(24.))
         .flex_shrink_0()
-        .gap(px(2.))
-        .child(div().text_size(px(11.)).text_color(rgb(MUTED)).child(label))
-        .child(field)
+        .rounded(px(12.))
+        .bg(rgb(if enabled { GREEN } else { SURFACE_2 }))
+        .border_1()
+        .border_color(rgb(if enabled { GREEN } else { BORDER_STRONG }))
+        .p(px(2.))
+        .flex()
+        .items_center()
+        .when(enabled, |el| el.justify_end())
+        .when(!enabled, |el| el.justify_start())
+        .child(
+            div()
+                .size(px(18.))
+                .rounded(px(9.))
+                .bg(rgb(if enabled { ON_ACCENT } else { SUBTLE })),
+        )
 }
 
 fn proxy_text_field(
@@ -2771,16 +4033,19 @@ fn proxy_text_field(
         .track_focus(focus)
         .cursor(gpui::CursorStyle::IBeam)
         .w(px(width))
-        .h(px(30.))
-        .px(px(9.))
+        .h(px(34.))
+        .px(px(10.))
         .flex()
         .items_center()
         .rounded(px(8.))
-        .bg(rgb(PANEL_HIGHLIGHT))
+        .bg(rgb(BACKGROUND))
         .border_1()
         .border_color(rgb(BORDER))
-        .text_size(px(13.))
+        .font_family(FONT_MONO)
+        .text_size(px(12.))
         .text_color(rgb(TEXT))
+        .hover(|style| style.border_color(rgb(BORDER_STRONG)))
+        .focus(|style| style.border_color(rgb(GREEN)))
         .child(value.to_owned())
 }
 
@@ -2788,25 +4053,35 @@ fn scroll_y(id: &'static str) -> gpui::Stateful<gpui::Div> {
     div().id(id).overflow_y_scroll()
 }
 
-fn icon_button(id: &'static str, label: &'static str, ping: bool) -> gpui::Stateful<gpui::Div> {
+fn header_icon_button(
+    id: &'static str,
+    label: &'static str,
+    icon: &'static str,
+    active: bool,
+    dot: bool,
+) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
         .role(gpui::Role::Button)
         .aria_label(label)
-        .size(px(40.))
+        .cursor_pointer()
+        .size(px(30.))
+        .rounded(px(8.))
         .flex()
         .items_center()
         .justify_center()
-        .rounded(px(10.))
-        .cursor_pointer()
-        .bg(rgb(PANEL_HIGHLIGHT))
-        .border_1()
-        .border_color(rgb(BORDER))
-        .hover(|style| style.bg(rgb(BORDER)).border_color(rgb(GREEN)))
-        .text_color(rgb(GREEN))
-        .child(icons::icon_sized(
-            if ping { "ping" } else { "refresh" },
-            22.,
+        .when(active, |el| el.bg(rgb(SURFACE_2)))
+        .hover(|style| style.bg(rgb(SURFACE_2)))
+        .child(icons::icon_colored(
+            icon,
+            16.,
+            if active {
+                TEXT
+            } else if dot {
+                GREEN
+            } else {
+                MUTED
+            },
         ))
 }
 
@@ -2816,6 +4091,25 @@ enum WindowIcon {
     Maximize,
     Restore,
     Close,
+}
+
+fn resize_edge_zone(edge: gpui::ResizeEdge, cursor: gpui::CursorStyle) -> gpui::Div {
+    let zone = div()
+        .absolute()
+        .cursor(cursor)
+        .on_mouse_down(gpui::MouseButton::Left, move |_, window, _| {
+            window.start_window_resize(edge);
+        });
+    match edge {
+        gpui::ResizeEdge::Top => zone.top(px(0.)).left(px(10.)).right(px(10.)).h(px(5.)),
+        gpui::ResizeEdge::Bottom => zone.bottom(px(0.)).left(px(10.)).right(px(10.)).h(px(5.)),
+        gpui::ResizeEdge::Left => zone.left(px(0.)).top(px(10.)).bottom(px(10.)).w(px(5.)),
+        gpui::ResizeEdge::Right => zone.right(px(0.)).top(px(10.)).bottom(px(10.)).w(px(5.)),
+        gpui::ResizeEdge::TopLeft => zone.top(px(0.)).left(px(0.)).size(px(10.)),
+        gpui::ResizeEdge::TopRight => zone.top(px(0.)).right(px(0.)).size(px(10.)),
+        gpui::ResizeEdge::BottomLeft => zone.bottom(px(0.)).left(px(0.)).size(px(10.)),
+        gpui::ResizeEdge::BottomRight => zone.bottom(px(0.)).right(px(0.)).size(px(10.)),
+    }
 }
 
 fn window_button(icon: WindowIcon) -> gpui::Stateful<gpui::Div> {
@@ -2837,9 +4131,9 @@ fn window_button(icon: WindowIcon) -> gpui::Stateful<gpui::Div> {
         .cursor_pointer()
         .hover(move |style| {
             style.bg(rgb(if icon == WindowIcon::Close {
-                0xc42b34
+                0x3A1D1B
             } else {
-                PANEL_HIGHLIGHT
+                SURFACE_2
             }))
         })
         .child(
@@ -2880,44 +4174,15 @@ fn window_button(icon: WindowIcon) -> gpui::Stateful<gpui::Div> {
                         }
                     }
                     if let Ok(path) = path.build() {
-                        window.paint_path(path, rgb(TEXT));
+                        window.paint_path(path, rgb(if icon == WindowIcon::Close {
+                            0xC9D2CA
+                        } else {
+                            MUTED
+                        }));
                     }
                 },
             )
             .size(px(14.)),
-        )
-}
-
-fn metric(label: &'static str, value: String, details: String) -> impl IntoElement {
-    div()
-        .flex_1()
-        .min_w(px(0.))
-        .h(px(112.))
-        .flex_shrink_0()
-        .rounded(px(14.))
-        .bg(rgb(PANEL))
-        .border_1()
-        .border_color(rgb(BORDER))
-        .p(px(14.))
-        .flex()
-        .flex_col()
-        .gap_2()
-        .child(
-            div()
-                .h(px(18.))
-                .truncate()
-                .text_size(px(12.))
-                .text_color(rgb(MUTED))
-                .child(label),
-        )
-        .child(div().h(px(24.)).truncate().text_size(px(16.)).child(value))
-        .child(
-            div()
-                .h(px(18.))
-                .truncate()
-                .text_size(px(12.))
-                .text_color(rgb(MUTED))
-                .child(details),
         )
 }
 
@@ -2938,13 +4203,14 @@ fn show_window(app: gpui::Entity<FoxholeApp>, cx: &mut App) {
         let _ = window.update(cx, |_, window, _| window.activate_window());
         return;
     }
-    let bounds = Bounds::centered(None, size(px(1080.), px(760.)), cx);
+    let bounds = Bounds::centered(None, size(px(460.), px(680.)), cx);
     let result = cx.open_window(
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: None,
             app_id: Some("foxray".into()),
-            window_min_size: Some(size(px(700.), px(640.))),
+            window_min_size: Some(size(px(400.), px(600.))),
+            window_decorations: Some(gpui::WindowDecorations::Client),
             ..Default::default()
         },
         move |window, cx| {
@@ -3013,7 +4279,7 @@ fn main() {
     }
     #[cfg(target_os = "linux")]
     if std::env::args().nth(1).as_deref() == Some("--tun-helper-version") {
-        println!("3");
+        println!("{}", tunnel::HELPER_VERSION);
         return;
     }
     #[cfg(target_os = "linux")]
@@ -3026,16 +4292,59 @@ fn main() {
         return;
     }
     #[cfg(target_os = "windows")]
+    if std::env::args().nth(1).as_deref() == Some("--tun-helper-version") {
+        println!("{}", tunnel::HELPER_VERSION);
+        return;
+    }
+    #[cfg(target_os = "windows")]
+    if std::env::args().nth(1).as_deref() == Some("--tun-service") {
+        let result = match std::env::args_os().nth(2) {
+            Some(path) => tunnel::run_service(std::path::PathBuf::from(path)),
+            None => Err("Windows tunnel service configuration path was missing.".to_owned()),
+        };
+        if let Err(error) = result {
+            logfile::note_error("windows tunnel service failed", &error);
+            std::process::exit(1);
+        }
+        return;
+    }
+    #[cfg(target_os = "windows")]
+    if std::env::args().nth(1).as_deref() == Some("--tun-helper-install") {
+        let args: Vec<std::ffi::OsString> = std::env::args_os().skip(2).collect();
+        let outcome = if args.len() == 2 {
+            tunnel::install_elevated(std::path::Path::new(&args[0]))
+        } else {
+            Err("Invalid Windows tunnel helper installer arguments.".to_owned())
+        };
+        if let Some(result_path) = args.get(1) {
+            let message = match &outcome {
+                Ok(()) => "OK".to_owned(),
+                Err(error) => error.replace(['\r', '\n'], " "),
+            };
+            if let Err(error) = std::fs::write(result_path, message) {
+                logfile::note_error("windows tunnel helper install result", &error.to_string());
+            }
+        }
+        if let Err(error) = outcome {
+            logfile::note_error("windows tunnel helper install failed", &error);
+            std::process::exit(1);
+        }
+        return;
+    }
+    #[cfg(target_os = "windows")]
     if std::env::args().nth(1).as_deref() == Some("--tun-helper-cleanup") {
         if let Err(error) = tunnel::cleanup_helper() {
-            eprintln!("{error}");
+            logfile::note_error("windows tunnel helper cleanup failed", &error);
             std::process::exit(1);
         }
         return;
     }
     #[cfg(target_os = "windows")]
     if std::env::args().nth(1).as_deref() == Some("--tun-helper-ipc") {
-        let _ = tunnel::helper(std::env::args().skip(2).collect());
+        if let Err(error) = tunnel::helper(std::env::args().skip(2).collect()) {
+            logfile::note_error("windows tunnel helper ipc failed", &error);
+            std::process::exit(1);
+        }
         return;
     }
     #[cfg(target_os = "windows")]
@@ -3088,6 +4397,15 @@ fn main() {
         .with_assets(icons::Assets)
         .with_quit_mode(gpui::QuitMode::Explicit)
         .run(move |cx: &mut App| {
+            let fonts: Vec<std::borrow::Cow<'static, [u8]>> = vec![
+                std::borrow::Cow::Borrowed(&include_bytes!("../assets/fonts/SpaceGrotesk-Regular.ttf")[..]),
+                std::borrow::Cow::Borrowed(&include_bytes!("../assets/fonts/SpaceGrotesk-Medium.ttf")[..]),
+                std::borrow::Cow::Borrowed(&include_bytes!("../assets/fonts/SpaceGrotesk-Bold.ttf")[..]),
+                std::borrow::Cow::Borrowed(&include_bytes!("../assets/fonts/IBMPlexMono-Regular.ttf")[..]),
+                std::borrow::Cow::Borrowed(&include_bytes!("../assets/fonts/IBMPlexMono-Medium.ttf")[..]),
+            ];
+            let _ = cx.text_system().add_fonts(fonts);
+            cx.bind_keys([gpui::KeyBinding::new("escape", NavigateBack, None)]);
             #[cfg(target_os = "linux")]
             let (sender, receiver) = std::sync::mpsc::channel();
             let (proxy_ip, proxy_port) = proxy::load_local_settings();
@@ -3109,11 +4427,14 @@ fn main() {
                     #[cfg(target_os = "linux")]
                     helper_installed: tunnel::installed(),
                     #[cfg(target_os = "windows")]
-                    helper_installed: true,
+                    helper_installed: tunnel::installed(),
                     #[cfg(target_os = "macos")]
                     helper_installed: tunnel::installed(),
                     #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
                     helper_installed: false,
+                    helper_prompt: false,
+                    pending_connect_bind: None,
+                    helper_error: None,
                     connection_error: {
                         #[cfg(target_os = "windows")]
                         {
@@ -3146,15 +4467,13 @@ fn main() {
                     routing_draft: None,
                     routing_target: String::new(),
                     routing_target_focus: cx.focus_handle(),
+                    locations_query: String::new(),
+                    locations_focus: cx.focus_handle(),
                     routing_target_selected: false,
                     routing_action: 0,
                     #[cfg(target_os = "linux")]
                     app_launch_busy: false,
                     routing_status: None,
-                    ping_busy: false,
-                    ping_result: None,
-                    ping_generation: 0,
-                    latencies: std::collections::HashMap::new(),
                     whole_system: false,
                     public_ip: None,
                     ip_revealed: false,
@@ -3182,6 +4501,29 @@ fn main() {
                 app.refresh_ip(cx);
                 app
             });
+            let back_app = app.downgrade();
+            cx.intercept_keystrokes(move |event, _window, cx| {
+                if event.keystroke.key != "escape" {
+                    return;
+                }
+                let handled = back_app
+                    .update(cx, |this, cx| {
+                        if this.helper_prompt {
+                            this.cancel_helper_prompt(cx);
+                            true
+                        } else if this.page == Page::Overview {
+                            false
+                        } else {
+                            this.navigate_back(cx);
+                            true
+                        }
+                    })
+                    .unwrap_or(false);
+                if handled {
+                    cx.stop_propagation();
+                }
+            })
+            .detach();
             #[cfg(target_os = "macos")]
             {
                 *dock_app.borrow_mut() = Some(app.downgrade());

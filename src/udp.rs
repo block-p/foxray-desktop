@@ -81,7 +81,7 @@ pub async fn associate(
                         let _permit = permit;
                         let reply = Reply { relay, peer: from, prefix };
                         let _ = match path {
-                            Path::Direct => direct_flow(&host, port, receiver, reply).await,
+                            Path::Direct => direct_flow(&upstream, &host, port, receiver, reply).await,
                             Path::Vpn => vpn_flow(&upstream, &host, port, receiver, reply).await,
                             Path::Block => unreachable!(),
                         };
@@ -126,6 +126,37 @@ fn target(packet: &[u8]) -> Option<(String, u16, usize)> {
     (port != 0).then_some((host, port, end + 2))
 }
 
+async fn direct_endpoint(
+    upstream: &Upstream,
+    host: &str,
+    port: u16,
+) -> io::Result<(SocketAddr, UdpSocket)> {
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    let _ = upstream;
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    let egress = upstream.direct_egress.read().unwrap().clone();
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    if let Some(egress) = egress {
+        let addresses = egress.resolve(host).await?;
+        let ip = *addresses
+            .first()
+            .ok_or_else(|| io::Error::other("Host did not resolve"))?;
+        let socket = egress.bind_udp(ip.is_ipv6())?;
+        return Ok((SocketAddr::new(ip, port), socket));
+    }
+    let peer = timeout(TIMEOUT, tokio::net::lookup_host((host, port)))
+        .await??
+        .next()
+        .ok_or_else(|| io::Error::other("Host did not resolve"))?;
+    let socket = UdpSocket::bind(if peer.is_ipv4() {
+        "0.0.0.0:0"
+    } else {
+        "[::]:0"
+    })
+    .await?;
+    Ok((peer, socket))
+}
+
 struct Reply {
     relay: Arc<UdpSocket>,
     peer: SocketAddr,
@@ -143,21 +174,13 @@ impl Reply {
 }
 
 async fn direct_flow(
+    upstream: &Upstream,
     host: &str,
     port: u16,
     mut packets: mpsc::Receiver<Bytes>,
     reply: Reply,
 ) -> io::Result<()> {
-    let peer = timeout(TIMEOUT, tokio::net::lookup_host((host, port)))
-        .await??
-        .next()
-        .ok_or_else(|| io::Error::other("Host did not resolve"))?;
-    let socket = UdpSocket::bind(if peer.is_ipv4() {
-        "0.0.0.0:0"
-    } else {
-        "[::]:0"
-    })
-    .await?;
+    let (peer, socket) = direct_endpoint(upstream, host, port).await?;
     socket.connect(peer).await?;
     let mut buffer = vec![0; MAX_DATAGRAM];
     loop {

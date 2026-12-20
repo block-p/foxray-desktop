@@ -193,6 +193,8 @@ impl Proxy {
                 name,
             }),
             alternatives: RwLock::new(Vec::new()),
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            direct_egress: RwLock::new(None),
             #[cfg(any(target_os = "windows", target_os = "macos"))]
             renewal_addresses: RwLock::new(Vec::new()),
             rules,
@@ -262,6 +264,11 @@ impl Proxy {
 
     pub fn ip_lookup(&self) -> (SocketAddr, [bool; 2]) {
         (self.local, self.ip_routes)
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    pub fn set_direct_egress(&self, egress: Arc<crate::direct_egress::DirectEgress>) {
+        *self.state.direct_egress.write().unwrap() = Some(egress);
     }
 
     pub fn set_alternatives(&self, alternatives: Vec<Server>) {
@@ -514,6 +521,8 @@ pub(crate) struct Upstream {
     pub(crate) rules: Rules,
     pub(crate) endpoint: RwLock<Endpoint>,
     alternatives: RwLock<Vec<Alternative>>,
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    pub(crate) direct_egress: RwLock<Option<Arc<crate::direct_egress::DirectEgress>>>,
     #[cfg(any(target_os = "windows", target_os = "macos"))]
     renewal_addresses: RwLock<Vec<(String, Vec<SocketAddr>)>>,
     tls: TlsConnector,
@@ -787,16 +796,61 @@ async fn serve(mut client: TcpStream, upstream: Arc<Upstream>) -> io::Result<()>
     } else {
         None
     };
-    let remote = tokio::time::timeout(Duration::from_secs(15), async {
-        let mut forward_head = None;
-        let authority = if let Some(target) = socks_target {
-            target
-        } else {
-            let head = read_headers(&mut client, vec![first]).await?;
-            let (authority, head) = parse_http_proxy_head(&head)?;
-            forward_head = head;
-            authority
+    let mut forward_head = None;
+    let authority = if let Some(target) = socks_target {
+        target
+    } else {
+        let head = read_headers(&mut client, vec![first]).await?;
+        let (authority, head) = parse_http_proxy_head(&head)?;
+        forward_head = head;
+        authority
+    };
+
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    if is_ip_authority(&authority) {
+        // Clients that have already resolved a domain to a real IP reach the
+        // proxy with only that IP. Reveal the first bytes (TLS SNI or HTTP
+        // Host) after acknowledging the proxy handshake, then apply the same
+        // domain rules before choosing direct or VPN egress.
+        if socks {
+            client
+                .write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0])
+                .await?;
+        } else if forward_head.is_none() {
+            client
+                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                .await?;
+        }
+        let sniffed = match &forward_head {
+            Some(head) => sniff_buffered(head),
+            None => sniff_stream(&mut client).await,
         };
+        let remote =
+            match open_route_sniffed(&upstream, &authority, sniffed.host.as_deref()).await {
+                Ok(remote) => remote,
+                Err(error) => {
+                    if forward_head.is_some() {
+                        let reply: &[u8] = if error.kind() == io::ErrorKind::PermissionDenied {
+                            b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n"
+                        } else {
+                            b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n"
+                        };
+                        let _ = client.write_all(reply).await;
+                    }
+                    return Err(error);
+                }
+            };
+        let mut remote = remote;
+        if !sniffed.bytes.is_empty() {
+            match &mut remote {
+                RouteStream::Direct(stream) => stream.write_all(&sniffed.bytes).await?,
+                RouteStream::Vpn(stream) => stream.write_all(&sniffed.bytes).await?,
+            }
+        }
+        return relay(client, remote, &upstream).await;
+    }
+
+    let remote = tokio::time::timeout(Duration::from_secs(15), async {
         let mut result = open_route(&upstream, &authority).await;
         if let (Ok(remote), Some(head)) = (&mut result, &forward_head) {
             match remote {
@@ -826,6 +880,14 @@ async fn serve(mut client: TcpStream, upstream: Arc<Upstream>) -> io::Result<()>
         result
     })
     .await??;
+    relay(client, remote, &upstream).await
+}
+
+async fn relay(
+    mut client: TcpStream,
+    remote: RouteStream,
+    upstream: &Upstream,
+) -> io::Result<()> {
     match remote {
         RouteStream::Direct(mut remote) => {
             tokio::io::copy_bidirectional(&mut client, &mut remote).await?;
@@ -942,7 +1004,7 @@ enum RouteStream {
     Vpn(Box<tokio_rustls::client::TlsStream<TcpStream>>),
 }
 
-async fn open_route(upstream: &Upstream, authority: &str) -> io::Result<RouteStream> {
+fn parse_authority(authority: &str) -> io::Result<(&str, u16)> {
     let (host, port) = authority
         .rsplit_once(':')
         .ok_or_else(|| io::Error::other("Invalid target"))?;
@@ -962,9 +1024,61 @@ async fn open_route(upstream: &Upstream, authority: &str) -> io::Result<RouteStr
     {
         return Err(io::Error::other("Invalid target"));
     }
-    match upstream.rules.proxy_path(host) {
+    let port = port.parse::<u16>().unwrap();
+    Ok((host, port))
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+fn is_ip_authority(authority: &str) -> bool {
+    let Ok((host, _)) = parse_authority(authority) else {
+        return false;
+    };
+    let host = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    host.parse::<IpAddr>().is_ok()
+}
+
+async fn open_route(upstream: &Upstream, authority: &str) -> io::Result<RouteStream> {
+    let (host, port) = parse_authority(authority)?;
+    let path = upstream.rules.proxy_path(host);
+    open_route_path(upstream, authority, host, port, path).await
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+async fn open_route_sniffed(
+    upstream: &Upstream,
+    authority: &str,
+    sniffed_host: Option<&str>,
+) -> io::Result<RouteStream> {
+    let (host, port) = parse_authority(authority)?;
+    let path = sniffed_host
+        .map(|domain| upstream.rules.proxy_path(domain))
+        .unwrap_or_else(|| upstream.rules.proxy_path(host));
+    let direct_host = match (path, sniffed_host) {
+        (Path::Direct, Some(domain)) => domain,
+        _ => host,
+    };
+    open_route_path(upstream, authority, direct_host, port, path).await
+}
+
+async fn open_route_path(
+    upstream: &Upstream,
+    authority: &str,
+    direct_host: &str,
+    port: u16,
+    path: Path,
+) -> io::Result<RouteStream> {
+    match path {
         Path::Direct => {
-            return TcpStream::connect((host, port.parse::<u16>().unwrap()))
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            let egress = upstream.direct_egress.read().unwrap().clone();
+            #[cfg(any(target_os = "linux", target_os = "windows"))]
+            if let Some(egress) = egress {
+                return egress.connect(direct_host, port).await.map(RouteStream::Direct);
+            }
+            return TcpStream::connect((direct_host, port))
                 .await
                 .map(RouteStream::Direct);
         }
@@ -979,6 +1093,194 @@ async fn open_route(upstream: &Upstream, authority: &str) -> io::Result<RouteStr
     connect(upstream, authority)
         .await
         .map(|stream| RouteStream::Vpn(Box::new(stream)))
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+const SNIFF_SIZE_LIMIT: usize = 16 * 1024;
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+const SNIFF_TIMEOUT: Duration = Duration::from_secs(3);
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+struct Sniffed {
+    host: Option<String>,
+    bytes: Vec<u8>,
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+enum Sniff {
+    NeedMore,
+    Done(Option<String>),
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+fn sniff_buffered(bytes: &[u8]) -> Sniffed {
+    let host = match inspect_sniff(bytes) {
+        Sniff::Done(host) => host,
+        Sniff::NeedMore => None,
+    };
+    Sniffed {
+        host,
+        bytes: bytes.to_vec(),
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+async fn sniff_stream(client: &mut TcpStream) -> Sniffed {
+    let mut bytes = Vec::new();
+    let deadline = Instant::now() + SNIFF_TIMEOUT;
+    loop {
+        if !bytes.is_empty() {
+            if let Sniff::Done(host) = inspect_sniff(&bytes) {
+                return Sniffed { host, bytes };
+            }
+        }
+        if bytes.len() >= SNIFF_SIZE_LIMIT {
+            return Sniffed { host: None, bytes };
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Sniffed { host: None, bytes };
+        }
+        let mut chunk = [0u8; 4096];
+        let max_read = (SNIFF_SIZE_LIMIT - bytes.len()).min(chunk.len());
+        match tokio::time::timeout(remaining, client.read(&mut chunk[..max_read])).await {
+            Ok(Ok(0)) | Ok(Err(_)) | Err(_) => return Sniffed { host: None, bytes },
+            Ok(Ok(n)) => bytes.extend_from_slice(&chunk[..n]),
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+fn inspect_sniff(bytes: &[u8]) -> Sniff {
+    let Some(&first) = bytes.first() else {
+        return Sniff::NeedMore;
+    };
+    if first == 0x16 {
+        if bytes.len() < 5 {
+            return Sniff::NeedMore;
+        }
+        if bytes[1] != 0x03 || !(0x01..=0x04).contains(&bytes[2]) {
+            return Sniff::Done(None);
+        }
+        let record_len = u16::from_be_bytes([bytes[3], bytes[4]]) as usize;
+        if record_len == 0 || record_len > SNIFF_SIZE_LIMIT - 5 {
+            return Sniff::Done(None);
+        }
+        if bytes.len() < 5 + record_len {
+            return Sniff::NeedMore;
+        }
+        return Sniff::Done(parse_tls_sni(&bytes[5..5 + record_len]));
+    }
+    if first.is_ascii_uppercase() {
+        if let Some(end) = bytes.windows(4).position(|window| window == b"\r\n\r\n") {
+            return Sniff::Done(parse_http_host(&bytes[..end + 4]));
+        }
+        let token_end = bytes
+            .iter()
+            .position(|byte| matches!(*byte, b' ' | b'\r' | b'\n'))
+            .unwrap_or(bytes.len());
+        if token_end > 16 || !bytes[..token_end].iter().all(u8::is_ascii_uppercase) {
+            return Sniff::Done(None);
+        }
+        return Sniff::NeedMore;
+    }
+    Sniff::Done(None)
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+fn parse_http_host(head: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(head).ok()?;
+    for line in text.split("\r\n").skip(1) {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        if !name.eq_ignore_ascii_case("host") {
+            continue;
+        }
+        let value = value.trim();
+        let host = if let Some(rest) = value.strip_prefix('[') {
+            rest.split_once(']').map(|(host, _)| host)?
+        } else {
+            value
+                .rsplit_once(':')
+                .filter(|(_, port)| {
+                    !port.is_empty() && port.bytes().all(|byte| byte.is_ascii_digit())
+                })
+                .map_or(value, |(host, _)| host)
+        };
+        let host = host.trim_end_matches('.').to_ascii_lowercase();
+        return (!host.is_empty() && host.len() <= 253).then_some(host);
+    }
+    None
+}
+
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+fn parse_tls_sni(record: &[u8]) -> Option<String> {
+    fn take<'a>(bytes: &'a [u8], pos: &mut usize, len: usize) -> Option<&'a [u8]> {
+        let end = pos.checked_add(len)?;
+        let slice = bytes.get(*pos..end)?;
+        *pos = end;
+        Some(slice)
+    }
+
+    let mut pos = 0;
+    if take(record, &mut pos, 1)?[0] != 1 {
+        return None;
+    }
+    let handshake_len = take(record, &mut pos, 3)?;
+    let handshake_len = (usize::from(handshake_len[0]) << 16)
+        | (usize::from(handshake_len[1]) << 8)
+        | usize::from(handshake_len[2]);
+    let body = take(record, &mut pos, handshake_len)?;
+    let mut pos = 0;
+    take(body, &mut pos, 2)?;
+    take(body, &mut pos, 32)?;
+    let session_id_len = usize::from(take(body, &mut pos, 1)?[0]);
+    take(body, &mut pos, session_id_len)?;
+    let suites_len = usize::from(u16::from_be_bytes(
+        take(body, &mut pos, 2)?.try_into().ok()?,
+    ));
+    take(body, &mut pos, suites_len)?;
+    let compression_len = usize::from(take(body, &mut pos, 1)?[0]);
+    take(body, &mut pos, compression_len)?;
+    if pos == body.len() {
+        return None;
+    }
+    let extensions_len = usize::from(u16::from_be_bytes(
+        take(body, &mut pos, 2)?.try_into().ok()?,
+    ));
+    let extensions = take(body, &mut pos, extensions_len)?;
+    let mut pos = 0;
+    while pos < extensions.len() {
+        let header = take(extensions, &mut pos, 4)?;
+        let kind = u16::from_be_bytes([header[0], header[1]]);
+        let len = usize::from(u16::from_be_bytes([header[2], header[3]]));
+        let data = take(extensions, &mut pos, len)?;
+        if kind != 0 {
+            continue;
+        }
+        let mut pos = 0;
+        let list_len = usize::from(u16::from_be_bytes(
+            take(data, &mut pos, 2)?.try_into().ok()?,
+        ));
+        let list = take(data, &mut pos, list_len)?;
+        let mut pos = 0;
+        while pos < list.len() {
+            let header = take(list, &mut pos, 3)?;
+            let name_len = usize::from(u16::from_be_bytes([header[1], header[2]]));
+            let name = take(list, &mut pos, name_len)?;
+            if header[0] != 0 {
+                continue;
+            }
+            let host = std::str::from_utf8(name)
+                .ok()?
+                .trim_end_matches('.')
+                .to_ascii_lowercase();
+            return (!host.is_empty() && host.len() <= 253).then_some(host);
+        }
+        return None;
+    }
+    None
 }
 
 async fn connect(
@@ -1085,5 +1387,75 @@ mod http_proxy_tests {
             )
             .is_err()
         );
+    }
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "windows")))]
+mod sniff_tests {
+    use super::*;
+
+    fn client_hello(host: &str) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend_from_slice(&[0x03, 0x03]);
+        body.extend_from_slice(&[0u8; 32]);
+        body.push(0);
+        body.extend_from_slice(&[0x00, 0x02, 0x13, 0x01]);
+        body.extend_from_slice(&[1, 0]);
+        let mut name_entry = vec![0];
+        name_entry.extend_from_slice(&(host.len() as u16).to_be_bytes());
+        name_entry.extend_from_slice(host.as_bytes());
+        let mut sni_data = Vec::new();
+        sni_data.extend_from_slice(&(name_entry.len() as u16).to_be_bytes());
+        sni_data.extend_from_slice(&name_entry);
+        let mut extension = vec![0, 0];
+        extension.extend_from_slice(&(sni_data.len() as u16).to_be_bytes());
+        extension.extend_from_slice(&sni_data);
+        body.extend_from_slice(&(extension.len() as u16).to_be_bytes());
+        body.extend_from_slice(&extension);
+        let mut handshake = vec![1];
+        let len = body.len();
+        handshake.extend_from_slice(&[(len >> 16) as u8, (len >> 8) as u8, len as u8]);
+        handshake.extend_from_slice(&body);
+        let mut record = vec![0x16, 0x03, 0x01];
+        record.extend_from_slice(&(handshake.len() as u16).to_be_bytes());
+        record.extend_from_slice(&handshake);
+        record
+    }
+
+    #[test]
+    fn extracts_sni_from_fragmented_tls_client_hello() {
+        let hello = client_hello("LMS.MJDKH.AC.IR");
+        assert!(matches!(inspect_sniff(&hello), Sniff::Done(Some(host)) if host == "lms.mjdkh.ac.ir"));
+        assert!(matches!(
+            inspect_sniff(&hello[..hello.len() - 1]),
+            Sniff::NeedMore
+        ));
+        assert!(matches!(inspect_sniff(&hello[..3]), Sniff::NeedMore));
+    }
+
+    #[test]
+    fn extracts_http_host_header_and_strips_port() {
+        let request =
+            b"GET http://1.2.3.4/ HTTP/1.1\r\nHost: Sub.MJDKH.AC.IR:8080\r\nAccept: */*\r\n\r\n";
+        assert!(matches!(inspect_sniff(request), Sniff::Done(Some(host)) if host == "sub.mjdkh.ac.ir"));
+        assert!(matches!(
+            inspect_sniff(&request[..request.len() - 2]),
+            Sniff::NeedMore
+        ));
+        let buffered = sniff_buffered(request);
+        assert_eq!(buffered.host.as_deref(), Some("sub.mjdkh.ac.ir"));
+        assert_eq!(buffered.bytes, request);
+    }
+
+    #[test]
+    fn unrelated_or_malformed_prefixes_fall_back_without_waiting() {
+        assert!(matches!(
+            inspect_sniff(b"SSH-2.0-OpenSSH_9.6"),
+            Sniff::Done(None)
+        ));
+        assert!(matches!(inspect_sniff(&[0x01, 0x00, 0x00]), Sniff::Done(None)));
+        let mut bad_tls = client_hello("example.com");
+        bad_tls[2] = 0x00;
+        assert!(matches!(inspect_sniff(&bad_tls), Sniff::Done(None)));
     }
 }

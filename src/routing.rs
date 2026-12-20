@@ -156,6 +156,7 @@ impl Rules {
 
     pub fn for_tunnel(&self) -> Self {
         Self {
+            proxy: self.proxy.clone(),
             shield: self.shield.clone(),
             shield_domains: self.shield_domains.clone(),
             ..Self::default()
@@ -291,7 +292,7 @@ pub fn parse_bypass(value: &str) -> Result<IpCidr, String> {
 }
 
 #[cfg(test)]
-mod bypass_serialization_tests {
+mod tests {
     use super::*;
 
     #[test]
@@ -302,6 +303,24 @@ mod bypass_serialization_tests {
             assert_eq!(parse_bypass(&serialized).unwrap(), network);
             assert!(serialized.contains('/'));
         }
+    }
+
+    #[test]
+    fn tunnel_rules_keep_proxy_and_shield_routing() {
+        let rules = Rules::parse(
+            "proxy direct example.org\nproxy block tracker.example\nproxy vpn video.example\nshield block ads.example\ntun direct 192.0.2.0/24\ntun kill-switch on",
+        )
+        .unwrap();
+        let tunnel = rules.for_tunnel();
+        assert!(tunnel.proxy_path("www.example.org") == Path::Direct);
+        assert!(tunnel.proxy_path("tracker.example") == Path::Block);
+        assert!(tunnel.proxy_path("video.example") == Path::Vpn);
+        assert!(tunnel.proxy_path("ads.example") == Path::Block);
+        assert!(tunnel.proxy_path("other.example") == Path::Vpn);
+        assert!(tunnel.bypass.is_empty());
+        assert!(!tunnel.kill_switch);
+        assert_eq!(rules.kill_switch, true);
+        assert_eq!(rules.bypass.len(), 1);
     }
 }
 

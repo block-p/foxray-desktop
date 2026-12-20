@@ -11,6 +11,22 @@ impl AssetSource for Assets {
             "power" => Some(include_bytes!("../assets/icons/power.svg")),
             "power-active" => Some(include_bytes!("../assets/icons/power-active.svg")),
             "ping" => Some(include_bytes!("../assets/icons/ping.svg")),
+            "account" => Some(include_bytes!("../assets/icons/account.svg")),
+            "settings" => Some(include_bytes!("../assets/icons/settings.svg")),
+            "location" => Some(include_bytes!("../assets/icons/location.svg")),
+            "shield" => Some(include_bytes!("../assets/icons/shield.svg")),
+            "bolt" => Some(include_bytes!("../assets/icons/bolt.svg")),
+            "download" => Some(include_bytes!("../assets/icons/download.svg")),
+            "upload" => Some(include_bytes!("../assets/icons/upload.svg")),
+            "chevron-right" => Some(include_bytes!("../assets/icons/chevron-right.svg")),
+            "check" => Some(include_bytes!("../assets/icons/check.svg")),
+            "globe" => Some(include_bytes!("../assets/icons/globe.svg")),
+            "copy" => Some(include_bytes!("../assets/icons/copy.svg")),
+            "paste" => Some(include_bytes!("../assets/icons/paste.svg")),
+            "trash" => Some(include_bytes!("../assets/icons/trash.svg")),
+            "alert" => Some(include_bytes!("../assets/icons/alert.svg")),
+            "arrow-left" => Some(include_bytes!("../assets/icons/arrow-left.svg")),
+            "search" => Some(include_bytes!("../assets/icons/search.svg")),
             "logout" => Some(include_bytes!("../assets/icons/log-out.svg")),
             "external" => Some(include_bytes!("../assets/icons/external-link.svg")),
             "wideflags/ar.png" => Some(include_bytes!("../assets/wideflags/ar.png")),
@@ -57,13 +73,8 @@ impl AssetSource for Assets {
     }
 }
 
-pub fn icon(name: &'static str) -> impl gpui::IntoElement {
-    icon_sized(name, 16.)
-}
-
-pub fn icon_sized(name: &'static str, size: f32) -> impl gpui::IntoElement {
+pub fn icon_colored(name: &'static str, size: f32, color: u32) -> impl gpui::IntoElement {
     use gpui::prelude::*;
-    let color = if name == "power" { 0x101711 } else { 0xa8ef68 };
     gpui::svg()
         .path(name)
         .size(gpui::px(size))

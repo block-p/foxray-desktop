@@ -1,9 +1,9 @@
 use crate::network;
 use std::{
     fs,
-    io::{self, BufRead},
+    io::{self, BufRead, Write},
     net::{IpAddr, SocketAddr},
-    os::unix::fs::{MetadataExt, PermissionsExt},
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     process::{Child, ChildStdin, Command, Stdio},
     thread,
     time::Duration,
@@ -11,6 +11,7 @@ use std::{
 use tun2proxy::{ArgDns, Args, CancellationToken};
 
 const HELPER: &str = "/usr/local/libexec/foxhole-rs";
+pub const HELPER_VERSION: &str = "4";
 const IP: &str = "/usr/sbin/ip";
 
 pub struct Tunnel {
@@ -75,7 +76,7 @@ impl Tunnel {
                 .strip_prefix("ERROR ")
                 .map(str::trim)
                 .filter(|message| !message.is_empty())
-                .unwrap_or("System tunnel did not start. Check the permission prompt.")
+                .unwrap_or("System tunnel did not start. Reinstall the system tunnel helper from Settings and try again.")
                 .into());
         }
         if !["1.1.1.1", "8.8.8.8", "208.67.222.222", "9.9.9.9"]
@@ -139,6 +140,35 @@ impl Drop for Tunnel {
     }
 }
 
+fn current_user() -> Result<String, String> {
+    let output = Command::new("/usr/bin/id")
+        .arg("-un")
+        .output()
+        .map_err(|error| format!("Could not determine the current user: {error}"))?;
+    if !output.status.success() {
+        return Err("Could not determine the current user.".into());
+    }
+    let user = String::from_utf8(output.stdout)
+        .map_err(|_| "Current user name is not valid UTF-8.".to_owned())?
+        .trim()
+        .to_owned();
+    if user.is_empty()
+        || user.len() > 64
+        || !user
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+    {
+        return Err("Current user name cannot be used for the helper policy.".into());
+    }
+    Ok(user)
+}
+
+fn polkit_rule(user: &str) -> String {
+    format!(
+        "polkit.addRule(function(action, subject) {{\n    if (action.id == \"org.freedesktop.policykit.exec\" &&\n        action.lookup(\"program\") == \"{HELPER}\" &&\n        subject.user == \"{user}\") {{\n        return polkit.Result.YES;\n    }}\n}});\n"
+    )
+}
+
 pub fn installed() -> bool {
     ["/usr", "/usr/local", "/usr/local/libexec", HELPER]
         .into_iter()
@@ -156,27 +186,44 @@ pub fn installed() -> bool {
         && Command::new(HELPER)
             .arg("--tun-helper-version")
             .output()
-            .is_ok_and(|out| out.status.success() && out.stdout == b"3\n")
+            .is_ok_and(|out| {
+                out.status.success() && out.stdout == format!("{HELPER_VERSION}\n").as_bytes()
+            })
 }
 
 pub fn install() -> Result<(), String> {
+    let user = current_user()?;
     let running_copy = format!("/proc/{}/exe", std::process::id());
+    let rule_path = std::env::temp_dir().join(format!(
+        "foxray-polkit-{}-{}.rules",
+        std::process::id(),
+        rand::random::<u64>()
+    ));
+    let mut rule_file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&rule_path)
+        .map_err(|error| format!("Could not stage the helper policy: {error}"))?;
+    if let Err(error) = rule_file.write_all(polkit_rule(&user).as_bytes()) {
+        let _ = fs::remove_file(&rule_path);
+        return Err(format!("Could not stage the helper policy: {error}"));
+    }
+    drop(rule_file);
+    let script = r#"set -eu
+install -D -T -o root -g root -m 0644 "$2" /etc/polkit-1/rules.d/50-foxray.rules
+install -D -T -o root -g root -m 0755 "$1" /usr/local/libexec/foxhole-rs
+"#;
     let result = Command::new("/usr/bin/pkexec")
-        .args([
-            "/usr/bin/install",
-            "-D",
-            "-T",
-            "-o",
-            "root",
-            "-g",
-            "root",
-            "-m",
-            "0755",
-            &running_copy,
-            HELPER,
-        ])
-        .status()
-        .map_err(|error| format!("Could not start helper installer: {error}"))?;
+        .arg("/bin/sh")
+        .arg("-c")
+        .arg(script)
+        .arg("foxray-helper-setup")
+        .arg(&running_copy)
+        .arg(&rule_path)
+        .status();
+    let _ = fs::remove_file(&rule_path);
+    let result = result.map_err(|error| format!("Could not start helper installer: {error}"))?;
     if result.success() && installed() {
         Ok(())
     } else {
@@ -230,7 +277,7 @@ pub fn verify_public_ip(interface: &str) -> Result<network::PublicIp, String> {
         .ok_or_else(|| "Could not verify the system tunnel route to the IP check service.".into())
 }
 
-fn route_device(destination: &str) -> Option<String> {
+pub(crate) fn route_device(destination: &str) -> Option<String> {
     ip_json(&["route", "get", destination])?[0]["dev"]
         .as_str()
         .map(str::to_owned)
@@ -240,7 +287,7 @@ fn route_via(destination: &str, interface: &str) -> bool {
     route_device(destination).as_deref() == Some(interface)
 }
 
-fn is_tunnel(device: &str) -> bool {
+pub(crate) fn is_tunnel(device: &str) -> bool {
     ip_json(&["-d", "link", "show", "dev", device])
         .and_then(|links| {
             links[0]["linkinfo"]["info_kind"]
@@ -390,4 +437,18 @@ pub fn helper(args: Vec<String>) -> Result<(), Box<dyn std::error::Error>> {
         result??;
         Ok(())
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn polkit_rule_authorizes_only_the_tunnel_helper_for_the_user() {
+        let rule = polkit_rule("alice");
+        assert!(rule.contains("org.freedesktop.policykit.exec"));
+        assert!(rule.contains("action.lookup(\"program\") == \"/usr/local/libexec/foxhole-rs\""));
+        assert!(rule.contains("subject.user == \"alice\""));
+        assert!(rule.contains("return polkit.Result.YES;"));
+    }
 }
