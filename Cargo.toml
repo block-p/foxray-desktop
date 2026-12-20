@@ -45,3 +45,6 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_Shel
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = "0.2"
 tproxy-config = { version = "7", default-features = false, features = ["unsafe-state-file"] }
+
+[patch.crates-io]
+gpui_ce_macos = { path = "vendor/gpui_ce_macos" }
