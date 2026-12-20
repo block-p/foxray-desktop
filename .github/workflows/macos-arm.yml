@@ -35,6 +35,17 @@ jobs:
           lipo Foxray.app/Contents/MacOS/foxray -verify_arch arm64
           Foxray.app/Contents/MacOS/foxray --tun-helper-version
           ditto -c -k --keepParent Foxray.app foxray-macos-aarch64.zip
+      - name: Capture the launch window
+        run: |
+          Foxray.app/Contents/MacOS/foxray &
+          app_pid=$!
+          sleep 6
+          screencapture -x overview.png
+          kill "$app_pid"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mac-preview
+          path: overview.png
       - name: Exercise packaged utun and cleanup
         run: sudo python3 .github/scripts/macos_tunnel_smoke.py Foxray.app/Contents/MacOS/foxray
       - uses: actions/upload-artifact@v4
