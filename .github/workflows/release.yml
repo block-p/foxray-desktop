@@ -61,6 +61,9 @@ jobs:
         if: runner.os == 'Windows'
         shell: powershell
         run: choco install nsis --yes --no-progress
+      - name: Install Mac DMG tooling
+        if: runner.os == 'macOS'
+        run: brew install create-dmg
       - name: Verify Windows proxy and route records
         if: runner.os == 'Windows'
         shell: bash
@@ -109,6 +112,16 @@ jobs:
           PLIST
               codesign --force --sign - "bundle/Foxray.app"
               ditto -c -k --keepParent "bundle/Foxray.app" "release/$asset.zip"
+              mkdir -p dmg-root
+              ditto "bundle/Foxray.app" "dmg-root/Foxray.app"
+              create-dmg \
+                --volname "Foxray" \
+                --window-size 640 400 \
+                --icon-size 112 \
+                --icon "Foxray.app" 170 190 \
+                --hide-extension "Foxray.app" \
+                --app-drop-link 470 190 \
+                "release/$asset.dmg" "dmg-root"
               ;;
             windows)
               cargo build --release --locked

@@ -4,7 +4,7 @@ RequestExecutionLevel user
 !include "MUI2.nsh"
 
 !ifndef PRODUCT_VERSION
-!define PRODUCT_VERSION "0.1.16"
+!define PRODUCT_VERSION "0.1.17"
 !endif
 
 Name "Foxray"
