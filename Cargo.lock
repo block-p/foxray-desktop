@@ -2024,11 +2024,12 @@ dependencies = [
 
 [[package]]
 name = "foxray"
-version = "0.1.17"
+version = "0.1.18"
 dependencies = [
  "base64 0.22.1",
  "bytes",
  "cidr",
+ "embed-resource",
  "gpui-ce",
  "gpui_ce_platform",
  "h2",

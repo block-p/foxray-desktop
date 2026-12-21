@@ -1,9 +1,10 @@
 [package]
 name = "foxray"
-version = "0.1.17"
+version = "0.1.18"
 edition = "2024"
 description = "Foxray Rust and GPUI desktop VPN client"
 license = "MIT"
+build = "build.rs"
 
 [dependencies]
 gpui = { package = "gpui-ce", version = "0.2.2" }
@@ -36,6 +37,9 @@ tproxy-config = { version = "7", default-features = false }
 
 [dev-dependencies]
 tempfile = "3"
+
+[build-dependencies]
+embed-resource = "3.0.12"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 ksni = { version = "0.3", features = ["blocking"] }

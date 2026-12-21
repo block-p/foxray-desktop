@@ -662,14 +662,13 @@ pub fn interface_index(name: &str) -> Result<u32, String> {
 pub fn verify(name: &str) -> Result<(), String> {
     let index = interface_index(name)?;
     let expected = [
-        (AF_INET, "0.0.0.0", "172.31.255.1"),
-        (AF_INET, "128.0.0.0", "172.31.255.1"),
-        (AF_INET6, "::", "::"),
-        (AF_INET6, "8000::", "::"),
+        (AF_INET, "0.0.0.0"),
+        (AF_INET, "128.0.0.0"),
+        (AF_INET6, "::"),
+        (AF_INET6, "8000::"),
     ];
-    for (family, destination, gateway) in expected {
+    for (family, destination) in expected {
         let destination: IpAddr = destination.parse().unwrap();
-        let gateway: IpAddr = gateway.parse().unwrap();
         let mut table = ptr::null_mut();
         status(
             unsafe { GetIpForwardTable2(family, &mut table) },
@@ -682,12 +681,11 @@ pub fn verify(name: &str) -> Result<(), String> {
                 && route.DestinationPrefix.PrefixLength == 1
                 && address(route.DestinationPrefix.Prefix)
                     .is_ok_and(|(address, _)| address == destination)
-                && address(route.NextHop).is_ok_and(|(address, _)| address == gateway)
         });
         unsafe { FreeMibTable(table.cast()) };
         if !installed {
             return Err(format!(
-                "The Windows tunnel route {destination}/1 via {gateway} is missing"
+                "The Windows tunnel route {destination}/1 is missing from the Foxray adapter"
             ));
         }
     }
