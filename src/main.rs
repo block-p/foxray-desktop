@@ -2162,9 +2162,7 @@ impl FoxholeApp {
                             .text_color(rgb(SUBTLE))
                             .child(mode_label),
                     )
-                    .when(cfg!(target_os = "macos") && !is_connected, |el| {
-                        el.child(div().mt(px(8.)).child(self.mode_selector(cx)))
-                    })
+                    .child(div().mt(px(8.)).child(self.mode_selector(cx)))
                     .when_some(error_text, |el, (message, color)| {
                         el.child(
                             div()
