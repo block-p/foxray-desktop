@@ -226,7 +226,11 @@ fn profile_roots() -> Result<Vec<PathBuf>, ProfileError> {
     ];
 
     #[cfg(target_os = "macos")]
-    let roots = [home.join("Library/Application Support/Firefox")];
+    let roots = [
+        home.join("Library/Application Support/Firefox"),
+        home.join("Library/Application Support/Firefox Developer Edition"),
+        home.join("Library/Application Support/Firefox Nightly"),
+    ];
 
     #[cfg(target_os = "windows")]
     let roots = [env::var_os("APPDATA")
