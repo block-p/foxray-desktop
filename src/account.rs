@@ -51,10 +51,28 @@ pub fn open_firefox_sign_in() -> Result<(), String> {
         ("snap", &["run", "firefox", "about:preferences#sync"]),
     ];
     #[cfg(target_os = "macos")]
-    let commands: &[(&str, &[&str])] = &[(
-        "open",
-        &["-a", "Firefox", "--args", "about:preferences#sync"],
-    )];
+    {
+        let mut apps = vec![PathBuf::from("/Applications/Firefox.app/Contents/MacOS/firefox")];
+        if let Some(home) = env::var_os("HOME") {
+            apps.push(
+                PathBuf::from(home).join("Applications/Firefox.app/Contents/MacOS/firefox"),
+            );
+        }
+        for firefox in apps.into_iter().filter(|path| path.is_file()) {
+            if Command::new(firefox)
+                .arg("about:preferences#sync")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .is_ok()
+            {
+                return Ok(());
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    let commands: &[(&str, &[&str])] = &[("open", &["-a", "Firefox"])];
     #[cfg(target_os = "windows")]
     let commands: &[(&str, &[&str])] = &[("firefox.exe", &["about:preferences#sync"])];
 
@@ -87,15 +105,27 @@ enum ProfileError {
 }
 
 fn read_firefox_account() -> Result<Option<FirefoxAccount>, ProfileError> {
-    let roots = profile_roots();
+    let roots = profile_roots()?;
     if roots.is_empty() {
         return Err(ProfileError::NoProfile);
     }
 
-    let mut profiles = roots
-        .iter()
-        .flat_map(|root| profile_dirs(root))
-        .collect::<Vec<_>>();
+    let mut profiles = Vec::new();
+    let mut first_error = None;
+    for root in &roots {
+        match profile_dirs(root) {
+            Ok(dirs) => profiles.extend(dirs),
+            Err(ProfileError::Read(error)) => {
+                first_error.get_or_insert(error);
+            }
+            Err(ProfileError::NoProfile) => {}
+        }
+    }
+    if let Some(error) = first_error {
+        if profiles.is_empty() {
+            return Err(ProfileError::Read(error));
+        }
+    }
     profiles.sort_by_key(|profile| {
         fs::metadata(profile.join("prefs.js"))
             .and_then(|metadata| metadata.modified())
@@ -114,12 +144,7 @@ fn read_profiles(profiles: Vec<PathBuf>) -> Result<Option<FirefoxAccount>, Profi
             Ok(contents) => contents,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
-                first_error.get_or_insert_with(|| {
-                    format!(
-                        "Firefox profile is not readable. Check its permissions: {}",
-                        signed_in.display()
-                    )
-                });
+                first_error.get_or_insert_with(|| profile_access_error(&signed_in, &error));
                 continue;
             }
             Err(error) => {
@@ -170,12 +195,26 @@ fn valid_session_token(token: &str) -> bool {
     token.len() == 64 && token.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
-fn profile_roots() -> Vec<PathBuf> {
+fn profile_access_error(path: &Path, _error: &std::io::Error) -> String {
+    #[cfg(target_os = "macos")]
+    if _error.kind() == std::io::ErrorKind::PermissionDenied {
+        return format!(
+            "macOS blocked Foxray from reading Firefox's sign-in ({}). Open System Settings → Privacy & Security → Full Disk Access, turn on Foxray, then quit Foxray and open it again.",
+            path.display()
+        );
+    }
+    format!(
+        "Firefox profile is not readable. Check its permissions: {}",
+        path.display()
+    )
+}
+
+fn profile_roots() -> Result<Vec<PathBuf>, ProfileError> {
     let Some(home) = env::var_os("HOME")
         .or_else(|| env::var_os("USERPROFILE"))
         .map(PathBuf::from)
     else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
 
     #[cfg(target_os = "linux")]
@@ -200,78 +239,128 @@ fn profile_roots() -> Vec<PathBuf> {
         .unwrap_or_else(|| home.join("AppData/Roaming"))
         .join("Mozilla/Firefox")];
 
-    roots.into_iter().filter(|path| path.is_dir()).collect()
+    let mut dirs = Vec::new();
+    for path in roots {
+        match fs::metadata(&path) {
+            Ok(metadata) if metadata.is_dir() => dirs.push(path),
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                return Err(ProfileError::Read(profile_access_error(&path, &error)));
+            }
+            Err(_) => {}
+        }
+    }
+    Ok(dirs)
 }
 
-fn profile_dirs(root: &Path) -> Vec<PathBuf> {
+fn profile_dirs(root: &Path) -> Result<Vec<PathBuf>, ProfileError> {
     let mut profiles = Vec::new();
     let ini = root.join("profiles.ini");
-    if let Ok(contents) = fs::read_to_string(ini) {
-        let mut section = String::new();
-        let mut values = Vec::<(String, String)>::new();
-        let mut sections = Vec::<(String, Vec<(String, String)>)>::new();
+    match fs::read_to_string(&ini) {
+        Ok(contents) => {
+            let mut section = String::new();
+            let mut values = Vec::<(String, String)>::new();
+            let mut sections = Vec::<(String, Vec<(String, String)>)>::new();
 
-        for line in contents.lines().map(str::trim) {
-            if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
-                continue;
-            }
-            if line.starts_with('[') && line.ends_with(']') {
-                if !section.is_empty() {
-                    sections.push((section, std::mem::take(&mut values)));
+            for line in contents.lines().map(str::trim) {
+                if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+                    continue;
                 }
-                section = line[1..line.len() - 1].to_owned();
-            } else if let Some((key, value)) = line.split_once('=') {
-                values.push((key.trim().to_owned(), value.trim().to_owned()));
+                if line.starts_with('[') && line.ends_with(']') {
+                    if !section.is_empty() {
+                        sections.push((section, std::mem::take(&mut values)));
+                    }
+                    section = line[1..line.len() - 1].to_owned();
+                } else if let Some((key, value)) = line.split_once('=') {
+                    values.push((key.trim().to_owned(), value.trim().to_owned()));
+                }
             }
-        }
-        if !section.is_empty() {
-            sections.push((section, values));
-        }
+            if !section.is_empty() {
+                sections.push((section, values));
+            }
 
-        for (name, entries) in sections {
-            if !name.starts_with("Install") && !name.starts_with("Profile") {
-                continue;
+            for (name, entries) in sections {
+                if !name.starts_with("Install") && !name.starts_with("Profile") {
+                    continue;
+                }
+                let value = |key: &str| {
+                    entries
+                        .iter()
+                        .find(|(k, _)| k == key)
+                        .map(|(_, v)| v.as_str())
+                };
+                if let Some(path) = value("Default").filter(|_| name.starts_with("Install")) {
+                    let path = PathBuf::from(path);
+                    profiles.push(if path.is_absolute() {
+                        path
+                    } else {
+                        root.join(path)
+                    });
+                } else if let Some(path) = value("Path") {
+                    profiles.push(if value("IsRelative") == Some("0") {
+                        PathBuf::from(path)
+                    } else {
+                        root.join(path)
+                    });
+                }
             }
-            let value = |key: &str| {
-                entries
-                    .iter()
-                    .find(|(k, _)| k == key)
-                    .map(|(_, v)| v.as_str())
-            };
-            if let Some(path) = value("Default").filter(|_| name.starts_with("Install")) {
-                let path = PathBuf::from(path);
-                profiles.push(if path.is_absolute() {
-                    path
-                } else {
-                    root.join(path)
-                });
-            } else if let Some(path) = value("Path") {
-                profiles.push(if value("IsRelative") == Some("0") {
-                    PathBuf::from(path)
-                } else {
-                    root.join(path)
-                });
-            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+            return Err(ProfileError::Read(profile_access_error(&ini, &error)));
+        }
+        Err(error) => {
+            return Err(ProfileError::Read(format!(
+                "Could not read Firefox profiles.ini ({}): {error}",
+                ini.display()
+            )));
         }
     }
 
-    if let Ok(entries) = fs::read_dir(root) {
-        profiles.extend(entries.flatten().filter_map(|entry| {
+    match fs::read_dir(root) {
+        Ok(entries) => profiles.extend(entries.flatten().filter_map(|entry| {
             let path = entry.path();
             let name = path.file_name()?.to_string_lossy();
             (path.is_dir() && name.contains(".default")).then_some(path)
-        }));
+        })),
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied && profiles.is_empty() => {
+            return Err(ProfileError::Read(profile_access_error(root, &error)));
+        }
+        Err(_) => {}
     }
 
     profiles.sort();
     profiles.dedup();
     profiles.retain(|path| path.is_dir());
-    profiles
+    Ok(profiles)
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resolves_install_defaults_and_relative_profiles() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("firefox");
+        let absolute = directory.path().join("custom-profile");
+        let relative = root.join("Profiles/relative.default");
+        fs::create_dir_all(&absolute).unwrap();
+        fs::create_dir_all(&relative).unwrap();
+        fs::write(
+            root.join("profiles.ini"),
+            format!(
+                "[Install4F96D1932A9F858E]\nDefault={}\nLocked=1\n\n[Profile1]\nName=relative\nIsRelative=1\nPath=Profiles/relative.default\n\n[Profile0]\nName=custom\nIsRelative=0\nPath={}\n",
+                absolute.display(),
+                absolute.display()
+            ),
+        )
+        .unwrap();
+
+        let profiles = profile_dirs(&root).ok().unwrap();
+        assert!(profiles.contains(&absolute));
+        assert!(profiles.contains(&relative));
+    }
 
     #[test]
     fn searches_remaining_profiles_when_first_has_no_session() {
